@@ -1,0 +1,182 @@
+import { randomUUID } from 'node:crypto';
+import type { FastifyInstance } from 'fastify';
+import { z } from 'zod';
+import { cast, Db, OutboxPoller, PmsClient, NotFoundError, ValidationError, type OutboxEventPayload } from '@sistema/service-kit';
+
+const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'expected YYYY-MM-DD');
+
+export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClient, poller: OutboxPoller): Promise<void> {
+  app.post<{ Params: { hotelId: string }; Body: unknown }>('/hotels/:hotelId/attendants', async (request, reply) => {
+    const input = z
+      .object({ name: z.string().min(1), shift: z.enum(['morning', 'afternoon', 'night']).default('morning') })
+      .parse(request.body);
+    const id = randomUUID();
+    const row = await db.queryOne('INSERT INTO attendants (id, hotel_id, name, shift) VALUES ($1, $2, $3, $4) RETURNING *', [
+      id, request.params.hotelId, input.name, input.shift
+    ]);
+    reply.code(201);
+    return row;
+  });
+
+  app.get<{ Params: { hotelId: string } }>('/hotels/:hotelId/attendants', async (request) => {
+    return cast(await db.query('SELECT * FROM attendants WHERE hotel_id = $1 AND active ORDER BY name', [request.params.hotelId]));
+  });
+
+  app.get<{ Querystring: unknown }>('/tasks', async (request) => {
+    const query = z
+      .object({
+        hotelId: z.string().uuid().optional(),
+        status: z.enum(['pending', 'in_progress', 'done']).optional(),
+        assigneeId: z.string().uuid().optional()
+      })
+      .parse(request.query);
+    return cast(
+      await db.query(
+        `SELECT * FROM tasks
+         WHERE ($1::uuid IS NULL OR hotel_id = $1)
+           AND ($2::text IS NULL OR status = $2)
+           AND ($3::uuid IS NULL OR assignee_id = $3)
+         ORDER BY created_at DESC LIMIT 200`,
+        [query.hotelId ?? null, query.status ?? null, query.assigneeId ?? null]
+      )
+    );
+  });
+
+  app.post<{ Body: unknown }>('/tasks', async (request, reply) => {
+    const input = z
+      .object({
+        hotelId: z.string().uuid(),
+        roomId: z.string().uuid().optional(),
+        roomNumber: z.string().optional(),
+        type: z.enum(['departure_clean', 'stayover', 'inspection', 'maintenance']),
+        priority: z.enum(['low', 'normal', 'high']).default('normal'),
+        notes: z.string().optional()
+      })
+      .parse(request.body);
+    const id = randomUUID();
+    const row = await db.queryOne(
+      `INSERT INTO tasks (id, hotel_id, room_id, room_number, type, priority, notes)
+       VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
+      [id, input.hotelId, input.roomId ?? null, input.roomNumber ?? null, input.type, input.priority, input.notes ?? null]
+    );
+    reply.code(201);
+    return row;
+  });
+
+  app.post<{ Params: { id: string }; Body: unknown }>('/tasks/:id/assign', async (request) => {
+    const input = z.object({ assigneeId: z.string().uuid() }).parse(request.body);
+    const task = await db.queryOne('SELECT * FROM tasks WHERE id = $1', [request.params.id]);
+    if (!task) throw NotFoundError(`task ${request.params.id} not found`);
+    const row = await db.queryOne("UPDATE tasks SET assignee_id = $1, status = 'in_progress' WHERE id = $2 RETURNING *", [
+      input.assigneeId, request.params.id
+    ]);
+    return row;
+  });
+
+  app.post<{ Params: { id: string } }>('/tasks/:id/complete', async (request) => {
+    const task = await db.queryOne('SELECT * FROM tasks WHERE id = $1', [request.params.id]);
+    if (!task) throw NotFoundError(`task ${request.params.id} not found`);
+    if (task.status === 'done') throw ValidationError('task already done');
+    const row = await db.queryOne("UPDATE tasks SET status = 'done', completed_at = now() WHERE id = $1 RETURNING *", [request.params.id]);
+    if (task.type !== 'inspection' && task.room_id) {
+      await pms.request('PATCH', `/rooms/${String(task.room_id)}/status`, { status: 'clean' });
+    }
+    return row;
+  });
+
+  app.get<{ Querystring: unknown }>('/work-orders', async (request) => {
+    const query = z.object({ hotelId: z.string().uuid().optional(), status: z.string().optional() }).parse(request.query);
+    return cast(
+      await db.query(
+        'SELECT * FROM work_orders WHERE ($1::uuid IS NULL OR hotel_id = $1) AND ($2::text IS NULL OR status = $2) ORDER BY created_at DESC LIMIT 200',
+        [query.hotelId ?? null, query.status ?? null]
+      )
+    );
+  });
+
+  app.post<{ Body: unknown }>('/work-orders', async (request, reply) => {
+    const input = z
+      .object({
+        hotelId: z.string().uuid(),
+        roomId: z.string().uuid().optional(),
+        area: z.string().min(1),
+        title: z.string().min(1),
+        description: z.string().optional(),
+        priority: z.enum(['low', 'normal', 'high', 'critical']).default('normal')
+      })
+      .parse(request.body);
+    const id = randomUUID();
+    const row = await db.queryOne(
+      `INSERT INTO work_orders (id, hotel_id, room_id, area, title, description, priority)
+       VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
+      [id, input.hotelId, input.roomId ?? null, input.area, input.title, input.description ?? null, input.priority]
+    );
+    reply.code(201);
+    return row;
+  });
+
+  app.post<{ Params: { id: string } }>('/work-orders/:id/start', async (request) => {
+    const row = await db.queryOne("UPDATE work_orders SET status = 'in_progress' WHERE id = $1 AND status = 'open' RETURNING *", [request.params.id]);
+    if (!row) throw NotFoundError(`open work order ${request.params.id} not found`);
+    return row;
+  });
+
+  app.post<{ Params: { id: string } }>('/work-orders/:id/complete', async (request) => {
+    const row = await db.queryOne(
+      "UPDATE work_orders SET status = 'done', completed_at = now() WHERE id = $1 AND status IN ('open', 'in_progress') RETURNING *",
+      [request.params.id]
+    );
+    if (!row) throw NotFoundError(`open work order ${request.params.id} not found`);
+    return row;
+  });
+
+  app.post<{ Params: { hotelId: string }; Body: unknown }>('/hotels/:hotelId/preventive-plans', async (request, reply) => {
+    const input = z
+      .object({
+        asset: z.string().min(1),
+        title: z.string().min(1),
+        everyDays: z.coerce.number().int().min(1),
+        nextDueAt: isoDate
+      })
+      .parse(request.body);
+    const id = randomUUID();
+    const row = await db.queryOne(
+      'INSERT INTO preventive_plans (id, hotel_id, asset, title, every_days, next_due_at) VALUES ($1, $2, $3, $4, $5, $6::date) RETURNING *',
+      [id, request.params.hotelId, input.asset, input.title, input.everyDays, input.nextDueAt]
+    );
+    reply.code(201);
+    return row;
+  });
+
+  app.get<{ Params: { hotelId: string } }>('/hotels/:hotelId/preventive-plans/due', async (request) => {
+    return cast(
+      await db.query('SELECT * FROM preventive_plans WHERE hotel_id = $1 AND next_due_at <= CURRENT_DATE ORDER BY next_due_at', [
+        request.params.hotelId
+      ])
+    );
+  });
+
+  poller.start();
+}
+
+export function createOpsEventHandlers(db: Db, pms: PmsClient): Record<string, (event: OutboxEventPayload) => Promise<void>> {
+  return {
+    'reservation.checked_out': async (event) => {
+      const payload = event.payload as { hotelId?: string; roomId?: string };
+      if (!payload.hotelId || !payload.roomId) return;
+      let roomNumber: string | null = null;
+      try {
+        const rooms = (await pms.request<Array<Record<string, unknown>>>('GET', `/hotels/${payload.hotelId}/rooms`)) ?? [];
+        const room = rooms.find((r) => r.id === payload.roomId);
+        roomNumber = room ? String(room.number) : null;
+      } catch {
+        roomNumber = null;
+      }
+      await db.query(
+        `INSERT INTO tasks (id, hotel_id, room_id, room_number, type, priority, source_event)
+         VALUES ($1, $2, $3, $4, 'departure_clean', 'high', $5)`,
+        [randomUUID(), payload.hotelId, payload.roomId, roomNumber, `event:${event.id}`]
+      );
+    }
+  };
+}

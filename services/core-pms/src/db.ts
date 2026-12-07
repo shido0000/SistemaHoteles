@@ -1,0 +1,55 @@
+import { readFileSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { Pool } from 'pg';
+
+export interface QueryRow {
+  [column: string]: unknown;
+}
+
+export class Db {
+  readonly pool: Pool;
+
+  constructor(databaseUrl: string) {
+    this.pool = new Pool({ connectionString: databaseUrl, max: 10 });
+  }
+
+  async migrate(): Promise<void> {
+    const migrationsDir = join(__dirname, '..', 'migrations');
+    const client = await this.pool.connect();
+    try {
+      await client.query('CREATE TABLE IF NOT EXISTS schema_migrations (name TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())');
+      const applied = await client.query<{ name: string }>('SELECT name FROM schema_migrations');
+      const appliedNames = new Set(applied.rows.map((r) => r.name));
+      const files = readdirSync(migrationsDir).filter((f) => f.endsWith('.sql')).sort();
+      for (const file of files) {
+        if (appliedNames.has(file)) continue;
+        const sql = readFileSync(join(migrationsDir, file), 'utf8');
+        await client.query('BEGIN');
+        try {
+          await client.query(sql);
+          await client.query('INSERT INTO schema_migrations (name) VALUES ($1)', [file]);
+          await client.query('COMMIT');
+        } catch (err) {
+          await client.query('ROLLBACK');
+          throw err;
+        }
+      }
+    } finally {
+      client.release();
+    }
+  }
+
+  async query<T extends QueryRow = QueryRow>(text: string, params: unknown[] = []): Promise<T[]> {
+    const result = await this.pool.query(text, params as never[]);
+    return result.rows as T[];
+  }
+
+  async queryOne<T extends QueryRow = QueryRow>(text: string, params: unknown[] = []): Promise<T | null> {
+    const rows = await this.query<T>(text, params);
+    return rows[0] ?? null;
+  }
+
+  async close(): Promise<void> {
+    await this.pool.end();
+  }
+}

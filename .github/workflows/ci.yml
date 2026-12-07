@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install
+      - run: npm run build
+      - run: npm test
+
+  smoke:
+    runs-on: ubuntu-latest
+    needs: build-test
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: sistema
+          POSTGRES_PASSWORD: sistema
+          POSTGRES_DB: sistema_hoteles
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sistema -d sistema_hoteles"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://sistema:sistema@localhost:5432/sistema_hoteles
+      PMS_BASE_URL: http://localhost:3001
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install
+      - run: npm run build
+      - name: Start services
+        run: |
+          for svc in core-pms booking-engine channel-manager revenue payments ops fnb leisure crm messaging checkin finance hr bi hub infra; do
+            case $svc in
+              core-pms) port=3001;; booking-engine) port=3002;; channel-manager) port=3003;; revenue) port=3004;;
+              payments) port=3005;; ops) port=3006;; fnb) port=3007;; leisure) port=3008;; crm) port=3009;;
+              messaging) port=3010;; checkin) port=3011;; finance) port=3012;; hr) port=3013;; bi) port=3014;;
+              hub) port=3015;; infra) port=3016;;
+            esac
+            (cd services/$svc && DATABASE_URL=$DATABASE_URL PORT=$port PMS_BASE_URL=$PMS_BASE_URL node dist/server.js > /tmp/$svc.log 2>&1 &)
+          done
+          sleep 6
+      - name: Smoke PMS lifecycle
+        run: node scripts/smoke.js
+      - name: Smoke E2E booking + channel manager
+        run: node scripts/smoke-e2e.js
+      - name: Smoke Phase 2 (revenue + payments)
+        run: node scripts/smoke-phase2.js
+      - name: Smoke Phase 3 (ops + fnb + leisure)
+        run: node scripts/smoke-phase3.js
+      - name: Smoke Phase 4 (crm + messaging + checkin)
+        run: node scripts/smoke-phase4.js
+      - name: Smoke Phases 5-6 (finance + hr + bi + hub + infra)
+        run: node scripts/smoke-phase5-6.js
+      - name: Print service logs on failure
+        if: failure()
+        run: |
+          for svc in core-pms booking-engine channel-manager revenue payments ops fnb leisure crm messaging checkin finance hr bi hub infra; do
+            echo "=== $svc ==="; tail -20 /tmp/$svc.log || true
+          done

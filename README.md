@@ -1,3 +1,127 @@
 # SistemaHoteles
 
-Suite hotelera modular. Ver la rama de desarrollo y el PR del núcleo (PMS, booking engine, channel manager).
+Suite hotelera modular para el mercado español (Barcelona/Cataluña): 16 microservicios
+Node/TypeScript que se interconectan por API y por eventos de dominio para cubrir
+distribución, reservas, revenue, pagos, operaciones, experiencia de huésped,
+finanzas, RRHH, BI, integraciones e infraestructura física.
+
+## Arquitectura
+
+```
+huésped ──► booking-engine (:3002) ──┐
+OTA ──► channel-manager (:3003) ─────┼──► core-pms (:3001) ──► PostgreSQL
+                                     │         │
+                                     │         └── outbox de eventos (tabla `events`)
+                                     └── API REST (Fastify), lógica compartida en @sistema/shared
+
+core-pms ── eventos ──► ops/crm/messaging/hub (OutboxPoller) ──► webhooks salientes
+revenue/payments/ops/fnb/leisure/crm/messaging/checkin/finance/bi ──► PmsClient ──► core-pms
+```
+
+## Servicios (16)
+
+| Servicio | Puerto | Responsabilidad |
+|---|---|---|
+| `core-pms` | 3001 | Núcleo: hoteles, habitaciones, tarifas, huéspedes, reservas, check-in/out, folio, disponibilidad, outbox de eventos |
+| `booking-engine` | 3002 | Motor de reserva directa (cotización y alta con canal `direct`) |
+| `channel-manager` | 3003 | Webhooks de OTAs (Booking.com, Expedia, Airbnb), deduplicación y alta en el PMS |
+| `revenue` | 3004 | RMS (pricing por ocupación + compset), rate shopping y CRS corporativo (cuentas, bloques, pickup) |
+| `payments` | 3005 | Intents de pago (requires_payment → authorized → captured → refunded) y remesas OTA |
+| `ops` | 3006 | Housekeeping (tarea automática al checkout) y mantenimiento (CMMS + planes preventivos) |
+| `fnb` | 3007 | POS F&B (outlets, menús, pedidos a folio), recetas/escandallos e inventario |
+| `leisure` | 3008 | Spa (citas con cargo a folio) y espacios de eventos MICE (leads, options, confirmaciones) |
+| `crm` | 3009 | Perfiles auto desde `reservation.created`, segmentos, reseñas, upselling y loyalty |
+| `messaging` | 3010 | Plantillas WhatsApp/email/SMS con triggers por eventos y render `{{vars}}` |
+| `checkin` | 3011 | Check-in digital (payload SES.Hospedajes), libro de viajeros y mobile keys |
+| `finance` | 3012 | Diario USALI, P&L/GOP, facturación Verifactu (huella encadenada), Facturae XML e IEET |
+| `hr` | 3013 | Empleados, turnos y fichajes (control horario) |
+| `bi` | 3014 | KPIs RevPAR/ADR/ocupación por noche y canal, export INE (CSV) |
+| `hub` | 3015 | API keys, suscripciones a webhooks y delivery log con reintento manual |
+| `infra` | 3016 | IoT/BMS (sensores energéticos/ESG), vouchers Wi-Fi y eventos de cerraduras |
+
+- **`packages/shared`** — contratos de dominio, eventos, pricing, disponibilidad, IEET, KPIs y Verifactu (funciones puras con tests).
+- **`packages/service-kit`** — kit transversal: `Db` con migraciones por servicio, `runService` (Fastify + healthz + auth), `PmsClient` y `OutboxPoller`.
+
+## Requisitos
+
+- Node.js >= 20
+- PostgreSQL (local o vía docker-compose)
+
+## Puesta en marcha con Docker
+
+```bash
+docker compose up --build
+# core-pms         http://localhost:3001   ...   infra http://localhost:3016
+# (todos los puertos 3001-3016 quedan publicados en el host)
+```
+
+## Puesta en marcha local
+
+```bash
+npm install
+export DATABASE_URL=postgres://sistema:sistema@localhost:5432/sistema_hoteles
+npm run build
+npm test
+npm run dev:pms      # terminal 1 (requiere PostgreSQL en marcha)
+npm run dev:booking  # terminal 2
+npm run dev:channels # terminal 3
+```
+
+Variables de entorno:
+
+| Variable | Servicio | Descripción |
+|---|---|---|
+| `DATABASE_URL` | todos | Cadena de conexión PostgreSQL (obligatoria) |
+| `PMS_BASE_URL` | todos menos core-pms | URL del PMS (por defecto `http://localhost:3001`) |
+| `PMS_API_KEY` | todos | Si se define en core-pms, obligatoria como cabecera `x-api-key` en el resto |
+| `PORT` | todos | Puerto de escucha (3001-3016) |
+
+## Ejemplo de flujo completo
+
+```bash
+HOTEL_ID=$(curl -s -X POST localhost:3001/hotels -H 'content-type: application/json' \
+  -d '{"name":"Hotel Ciutat Vella"}' | node -pe 'JSON.parse(require("fs").readFileSync(0)).id')
+
+RT_ID=$(curl -s -X POST localhost:3001/hotels/$HOTEL_ID/room-types -H 'content-type: application/json' \
+  -d '{"code":"STD","name":"Doble","maxOccupancy":2,"totalRooms":5}' | node -pe 'JSON.parse(require("fs").readFileSync(0)).id')
+
+curl -s -X POST localhost:3001/hotels/$HOTEL_ID/rate-plans -H 'content-type: application/json' \
+  -d "{\"roomTypeId\":\"$RT_ID\",\"code\":\"BAR\",\"name\":\"Best Available\",\"basePriceCents\":15000}"
+
+curl -s "localhost:3002/quote?hotelId=$HOTEL_ID&from=2026-04-10&to=2026-04-13"
+
+curl -s -X POST localhost:3002/bookings -H 'content-type: application/json' -d "{
+  \"hotelId\": \"$HOTEL_ID\", \"roomTypeId\": \"$RT_ID\",
+  \"checkIn\": \"2026-04-10\", \"checkOut\": \"2026-04-13\",
+  \"guest\": {\"email\":\"guest@example.com\",\"firstName\":\"Ana\",\"lastName\":\"García\"}
+}"
+```
+
+## Convenciones
+
+- Importes en **céntimos** (enteros); nunca floats.
+- Fechas en `YYYY-MM-DD` (UTC); noches = `[checkIn, checkOut)`.
+- Estados de reserva: `pending → confirmed → checked_in → checked_out`, o `cancelled`.
+- Disponibilidad: única fuente de verdad en el PMS; el resto de servicios la consultan.
+- Eventos de dominio: patrón outbox en la tabla `events` del PMS (base para el bus futuro).
+
+## Verificación
+
+```bash
+npm test                      # tests unitarios (funciones puras compartidas)
+node scripts/smoke.js         # ciclo de vida PMS
+node scripts/smoke-e2e.js     # booking engine + channel manager
+node scripts/smoke-phase2.js  # RMS/CRS + pagos
+node scripts/smoke-phase3.js  # housekeeping + F&B + spa/MICE
+node scripts/smoke-phase4.js  # CRM + mensajería + check-in digital
+node scripts/smoke-phase5-6.js# finanzas/RRHH/BI + hub + infra
+```
+
+## Roadmap — fases implementadas
+
+1. ✅ Fase 1: núcleo PMS + booking engine + channel manager
+2. ✅ Fase 2: RMS + rate shopping + CRS + pagos y remesas OTA
+3. ✅ Fase 3: housekeeping + mantenimiento + POS F&B + escandallos + spa + MICE
+4. ✅ Fase 4: CRM + loyalty + upselling + mensajería + check-in digital (SES.Hospedajes) + mobile keys
+5. ✅ Fase 5: USALI + Verifactu/Facturae + IEET + RRHH + BI (RevPAR/ADR/INE)
+6. ✅ Fase 6: hub de integraciones (webhooks) + IoT/BMS + Wi-Fi + cerraduras

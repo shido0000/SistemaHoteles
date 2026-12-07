@@ -1,0 +1,267 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: sistema
+      POSTGRES_PASSWORD: sistema
+      POSTGRES_DB: sistema_hoteles
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sistema -d sistema_hoteles"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  core-pms:
+    build:
+      context: .
+      dockerfile: services/core-pms/Dockerfile
+    environment:
+      DATABASE_URL: postgres://sistema:sistema@postgres:5432/sistema_hoteles
+      PORT: "3001"
+      PMS_API_KEY: ${PMS_API_KEY:-}
+    ports:
+      - "3001:3001"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  booking-engine:
+    build:
+      context: .
+      dockerfile: services/booking-engine/Dockerfile
+    environment:
+      PMS_BASE_URL: http://core-pms:3001
+      PMS_API_KEY: ${PMS_API_KEY:-}
+      PORT: "3002"
+    ports:
+      - "3002:3002"
+    depends_on:
+      - core-pms
+
+  channel-manager:
+    build:
+      context: .
+      dockerfile: services/channel-manager/Dockerfile
+    environment:
+      PMS_BASE_URL: http://core-pms:3001
+      PMS_API_KEY: ${PMS_API_KEY:-}
+      PORT: "3003"
+    ports:
+      - "3003:3003"
+    depends_on:
+      - core-pms
+
+  revenue:
+    build:
+      context: .
+      dockerfile: Dockerfile.service
+      args:
+        SERVICE_NAME: revenue
+    environment:
+      DATABASE_URL: postgres://sistema:sistema@postgres:5432/sistema_hoteles
+      PMS_BASE_URL: http://core-pms:3001
+      PMS_API_KEY: ${PMS_API_KEY:-}
+      PORT: "3004"
+    ports:
+      - "3004:3004"
+    depends_on:
+      - core-pms
+
+  payments:
+    build:
+      context: .
+      dockerfile: Dockerfile.service
+      args:
+        SERVICE_NAME: payments
+    environment:
+      DATABASE_URL: postgres://sistema:sistema@postgres:5432/sistema_hoteles
+      PMS_BASE_URL: http://core-pms:3001
+      PMS_API_KEY: ${PMS_API_KEY:-}
+      PORT: "3005"
+    ports:
+      - "3005:3005"
+    depends_on:
+      - core-pms
+
+  ops:
+    build:
+      context: .
+      dockerfile: Dockerfile.service
+      args:
+        SERVICE_NAME: ops
+    environment:
+      DATABASE_URL: postgres://sistema:sistema@postgres:5432/sistema_hoteles
+      PMS_BASE_URL: http://core-pms:3001
+      PMS_API_KEY: ${PMS_API_KEY:-}
+      PORT: "3006"
+    ports:
+      - "3006:3006"
+    depends_on:
+      - core-pms
+
+  fnb:
+    build:
+      context: .
+      dockerfile: Dockerfile.service
+      args:
+        SERVICE_NAME: fnb
+    environment:
+      DATABASE_URL: postgres://sistema:sistema@postgres:5432/sistema_hoteles
+      PMS_BASE_URL: http://core-pms:3001
+      PMS_API_KEY: ${PMS_API_KEY:-}
+      PORT: "3007"
+    ports:
+      - "3007:3007"
+    depends_on:
+      - core-pms
+
+  leisure:
+    build:
+      context: .
+      dockerfile: Dockerfile.service
+      args:
+        SERVICE_NAME: leisure
+    environment:
+      DATABASE_URL: postgres://sistema:sistema@postgres:5432/sistema_hoteles
+      PMS_BASE_URL: http://core-pms:3001
+      PMS_API_KEY: ${PMS_API_KEY:-}
+      PORT: "3008"
+    ports:
+      - "3008:3008"
+    depends_on:
+      - core-pms
+
+  crm:
+    build:
+      context: .
+      dockerfile: Dockerfile.service
+      args:
+        SERVICE_NAME: crm
+    environment:
+      DATABASE_URL: postgres://sistema:sistema@postgres:5432/sistema_hoteles
+      PMS_BASE_URL: http://core-pms:3001
+      PMS_API_KEY: ${PMS_API_KEY:-}
+      PORT: "3009"
+    ports:
+      - "3009:3009"
+    depends_on:
+      - core-pms
+
+  messaging:
+    build:
+      context: .
+      dockerfile: Dockerfile.service
+      args:
+        SERVICE_NAME: messaging
+    environment:
+      DATABASE_URL: postgres://sistema:sistema@postgres:5432/sistema_hoteles
+      PMS_BASE_URL: http://core-pms:3001
+      PMS_API_KEY: ${PMS_API_KEY:-}
+      PORT: "3010"
+    ports:
+      - "3010:3010"
+    depends_on:
+      - core-pms
+
+  checkin:
+    build:
+      context: .
+      dockerfile: Dockerfile.service
+      args:
+        SERVICE_NAME: checkin
+    environment:
+      DATABASE_URL: postgres://sistema:sistema@postgres:5432/sistema_hoteles
+      PMS_BASE_URL: http://core-pms:3001
+      PMS_API_KEY: ${PMS_API_KEY:-}
+      PORT: "3011"
+    ports:
+      - "3011:3011"
+    depends_on:
+      - core-pms
+
+  finance:
+    build:
+      context: .
+      dockerfile: Dockerfile.service
+      args:
+        SERVICE_NAME: finance
+    environment:
+      DATABASE_URL: postgres://sistema:sistema@postgres:5432/sistema_hoteles
+      PMS_BASE_URL: http://core-pms:3001
+      PMS_API_KEY: ${PMS_API_KEY:-}
+      PORT: "3012"
+    ports:
+      - "3012:3012"
+    depends_on:
+      - core-pms
+
+  hr:
+    build:
+      context: .
+      dockerfile: Dockerfile.service
+      args:
+        SERVICE_NAME: hr
+    environment:
+      DATABASE_URL: postgres://sistema:sistema@postgres:5432/sistema_hoteles
+      PMS_BASE_URL: http://core-pms:3001
+      PMS_API_KEY: ${PMS_API_KEY:-}
+      PORT: "3013"
+    ports:
+      - "3013:3013"
+    depends_on:
+      - core-pms
+
+  bi:
+    build:
+      context: .
+      dockerfile: Dockerfile.service
+      args:
+        SERVICE_NAME: bi
+    environment:
+      DATABASE_URL: postgres://sistema:sistema@postgres:5432/sistema_hoteles
+      PMS_BASE_URL: http://core-pms:3001
+      PMS_API_KEY: ${PMS_API_KEY:-}
+      PORT: "3014"
+    ports:
+      - "3014:3014"
+    depends_on:
+      - core-pms
+
+  hub:
+    build:
+      context: .
+      dockerfile: Dockerfile.service
+      args:
+        SERVICE_NAME: hub
+    environment:
+      DATABASE_URL: postgres://sistema:sistema@postgres:5432/sistema_hoteles
+      PMS_BASE_URL: http://core-pms:3001
+      PMS_API_KEY: ${PMS_API_KEY:-}
+      PORT: "3015"
+    ports:
+      - "3015:3015"
+    depends_on:
+      - core-pms
+
+  infra:
+    build:
+      context: .
+      dockerfile: Dockerfile.service
+      args:
+        SERVICE_NAME: infra
+    environment:
+      DATABASE_URL: postgres://sistema:sistema@postgres:5432/sistema_hoteles
+      PMS_BASE_URL: http://core-pms:3001
+      PMS_API_KEY: ${PMS_API_KEY:-}
+      PORT: "3016"
+    ports:
+      - "3016:3016"
+    depends_on:
+      - core-pms
+
+volumes:
+  pgdata:
