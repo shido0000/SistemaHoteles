@@ -6,11 +6,13 @@ import { Dashboard } from './pages/Dashboard';
 import { Recepcion } from './pages/Recepcion';
 import { Housekeeping } from './pages/Housekeeping';
 import { Finanzas } from './pages/Finanzas';
+import { Ingresos } from './pages/Ingresos';
 
-type Page = 'dashboard' | 'recepcion' | 'housekeeping' | 'finanzas';
+type Page = 'dashboard' | 'ingresos' | 'recepcion' | 'housekeeping' | 'finanzas';
 
 const NAV: Array<{ id: Page; label: string }> = [
   { id: 'dashboard', label: 'Dashboard' },
+  { id: 'ingresos', label: 'Ingresos' },
   { id: 'recepcion', label: 'Recepción' },
   { id: 'housekeeping', label: 'Housekeeping' },
   { id: 'finanzas', label: 'Finanzas' }
@@ -77,6 +79,7 @@ function App() {
         {page === 'recepcion' && <Recepcion />}
         {page === 'housekeeping' && <Housekeeping />}
         {page === 'finanzas' && <Finanzas />}
+        {page === 'ingresos' && <Ingresos />}
       </main>
     </div>
   );

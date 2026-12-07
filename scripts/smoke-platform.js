@@ -121,6 +121,13 @@ async function main() {
   assertEq(alerts.status, 200, 'bi alerts');
   assertEq(alerts.json.alerts.length >= 1, true, 'revpar alert fires below threshold');
 
+  const pickup = await api(BI, 'GET', `/hotels/${hotelId}/pickup?from=2027-03-01&to=2027-03-31`);
+  assertEq(pickup.status, 200, 'bi pickup');
+  assertEq(Array.isArray(pickup.json.series), true, 'bi pickup series');
+
+  const compset = await api(BI, 'GET', `/hotels/${hotelId}/compset?from=2027-03-01&to=2027-03-08`);
+  assertEq(compset.status, 200, 'bi compset curve');
+
   // CRM RGPD
   const consents = await api(CRM, 'POST', `/profiles/${crypto.randomUUID()}/consents`, { consentType: 'marketing', granted: true });
   assertEq(consents.status, 404, 'consent for unknown profile 404s');

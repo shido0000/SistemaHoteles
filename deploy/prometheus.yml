@@ -1,0 +1,27 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: sistema-services
+    static_configs:
+      - targets:
+          - core-pms:3001
+          - booking-engine:3002
+          - channel-manager:3003
+          - revenue:3004
+          - payments:3005
+          - ops:3006
+          - fnb:3007
+          - leisure:3008
+          - crm:3009
+          - messaging:3010
+          - checkin:3011
+          - finance:3012
+          - hr:3013
+          - bi:3014
+          - hub:3015
+          - infra:3016
+          - gateway:3017
+          - dw:3018
+    metrics_path: /metrics

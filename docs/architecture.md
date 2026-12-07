@@ -130,6 +130,16 @@ los PMS internacionales.
 - **RGPD activo**: registro de consentimientos por finalidad, exportación de datos
   del huésped (GET /profiles/:id/export), anonimización automática de perfiles
   inactivos (POST /admin/anonymize?inactiveYears=N) y borrado ya existente.
+- **Bus de eventos opcional**: con `AMQP_URL` el hub publica el outbox del PMS a un
+  exchange tópico de RabbitMQ (`sistema.events`, routing key = tipo de evento,
+  at-least-once, mensajes persistentes); sin RabbitMQ sigue funcionando el polling.
+- **Observabilidad completa**: Prometheus scrapea `/metrics` de los 18 servicios y
+  Grafana viene preprovisionado (datasource + dashboard de req/s, errores 5xx y
+  latencia p95). El gateway añade CORS y rate-limit global (300 req/min).
+- **Panel de Ingresos**: la app admin añade forecast de ocupación a 30 días, curva
+  de precios vs compset (nuevo endpoint `GET /compset/:hotelId/curve` en revenue,
+  expuesto por BI en `GET /hotels/:hotelId/compset`) y pickup de reservas
+  (`GET /hotels/:hotelId/pickup`).
 - **Calidad**: tests de integración por servicio (core-pms, crm, gateway) con
   fastify.inject + Postgres real, contract tests de PmsClient, cobertura con
   node --test --experimental-test-coverage en CI, migraciones automáticas al

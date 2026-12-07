@@ -9,16 +9,18 @@
     "test": "tsc -p tsconfig.json && node --test dist/test/*.test.js"
   },
   "dependencies": {
-    "@sistema/shared": "*",
-    "@sistema/service-kit": "*",
-    "fastify": "^4.28.1",
+    "@fastify/cors": "^8.5.0",
+    "@fastify/rate-limit": "^9.1.0",
     "@fastify/reply-from": "^9.0.1",
+    "@sistema/service-kit": "*",
+    "@sistema/shared": "*",
+    "fastify": "^4.28.1",
     "pg": "^8.13.1",
     "zod": "^3.23.8"
   },
   "devDependencies": {
-    "typescript": "^5.6.3",
     "@types/node": "^22.9.0",
-    "@types/pg": "^8.11.10"
+    "@types/pg": "^8.11.10",
+    "typescript": "^5.6.3"
   }
 }

@@ -1,5 +1,6 @@
 import { OutboxPoller, PmsClient, runService } from '@sistema/service-kit';
 import { createHubEventHandlers, registerRoutes } from './app';
+import { startEventRelay } from './relay';
 
 async function main(): Promise<void> {
   const pms = new PmsClient({
@@ -13,6 +14,10 @@ async function main(): Promise<void> {
       const handlers = createHubEventHandlers(db);
       const poller = new OutboxPoller(pms, handlers);
       await registerRoutes(app, db, poller);
+      await startEventRelay(pms, {
+        amqpUrl: process.env.AMQP_URL,
+        intervalMs: Number(process.env.RELAY_INTERVAL_MS ?? 3000)
+      });
     }
   });
 }
