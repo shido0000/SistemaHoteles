@@ -1,0 +1,59 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: sistema
+      POSTGRES_PASSWORD: sistema
+      POSTGRES_DB: sistema_hoteles
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sistema -d sistema_hoteles"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  core-pms:
+    build:
+      context: .
+      dockerfile: services/core-pms/Dockerfile
+    environment:
+      DATABASE_URL: postgres://sistema:sistema@postgres:5432/sistema_hoteles
+      PORT: "3001"
+      PMS_API_KEY: ${PMS_API_KEY:-}
+    ports:
+      - "3001:3001"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  booking-engine:
+    build:
+      context: .
+      dockerfile: services/booking-engine/Dockerfile
+    environment:
+      PMS_BASE_URL: http://core-pms:3001
+      PMS_API_KEY: ${PMS_API_KEY:-}
+      PORT: "3002"
+    ports:
+      - "3002:3002"
+    depends_on:
+      - core-pms
+
+  channel-manager:
+    build:
+      context: .
+      dockerfile: services/channel-manager/Dockerfile
+    environment:
+      PMS_BASE_URL: http://core-pms:3001
+      PMS_API_KEY: ${PMS_API_KEY:-}
+      PORT: "3003"
+    ports:
+      - "3003:3003"
+    depends_on:
+      - core-pms
+
+volumes:
+  pgdata:
