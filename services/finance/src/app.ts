@@ -2,9 +2,23 @@ import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { ivaCents, ieetCents, huella, usaliSummary, nightsBetween, IVA_LODGING_PCT } from '@sistema/shared';
-import { cast, Db, PmsClient, NotFoundError } from '@sistema/service-kit';
+import { cast, Db, PmsClient, NotFoundError, ConflictError } from '@sistema/service-kit';
+import { invoiceHtml } from './print';
 
 const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'expected YYYY-MM-DD');
+
+async function nextInvoiceNumber(db: Db, hotelId: string, series: string, year: number): Promise<{ number: string; numberSeq: number }> {
+  await db.query(
+    'INSERT INTO invoice_series (id, hotel_id, code, next_number) VALUES ($1, $2, $3, 1) ON CONFLICT (hotel_id, code) DO NOTHING',
+    [randomUUID(), hotelId, series]
+  );
+  const row = await db.queryOne<{ next_number: number }>(
+    'UPDATE invoice_series SET next_number = next_number + 1 WHERE hotel_id = $1 AND code = $2 RETURNING next_number',
+    [hotelId, series]
+  );
+  const seq = Number(row?.next_number ?? 1) - 1;
+  return { number: `${series}-${year}-${String(seq).padStart(6, '0')}`, numberSeq: seq };
+}
 
 function issuedAtIso(value: unknown): string {
   if (value instanceof Date) return value.toISOString();
@@ -87,7 +101,8 @@ export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClien
         reservationCode: z.string().min(1),
         issuerNif: z.string().regex(/^[A-Z0-9]{9}$/, 'expected Spanish NIF/CIF'),
         category: z.enum(['5', '4', '3', '2', '1', 'apartment', 'aparthotel', 'hostal']).default('4'),
-        exemptGuests: z.coerce.number().int().min(0).default(0)
+        exemptGuests: z.coerce.number().int().min(0).default(0),
+        series: z.string().min(1).max(10).default('F')
       })
       .parse(request.body);
     const reservation = await pms.request<Record<string, unknown>>('GET', `/reservations/${input.reservationCode}`);
@@ -99,8 +114,9 @@ export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClien
     const guests = Number(reservation.adults) + Number(reservation.children);
     const ieet = ieetCents(input.category, nights, guests, input.exemptGuests);
 
+    const year = new Date().getUTCFullYear();
+    const { number, numberSeq } = await nextInvoiceNumber(db, reservation.hotelId as string, input.series, year);
     const last = await db.queryOne<{ huella: string }>('SELECT huella FROM invoices ORDER BY issued_at DESC LIMIT 1');
-    const number = `F-${new Date().getFullYear()}-${randomUUID().slice(0, 8).toUpperCase()}`;
     const issuedAt = new Date().toISOString();
     const signature = huella(last?.huella ?? null, {
       id: number,
@@ -110,12 +126,78 @@ export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClien
     });
     const id = randomUUID();
     const row = await db.queryOne(
-      `INSERT INTO invoices (id, hotel_id, reservation_code, number, issuer_nif, issued_at, base_cents, iva_cents, ieet_cents, total_cents, huella, prev_huella)
-       VALUES ($1, $2, $3, $4, $5, $6::timestamptz, $7, $8, $9, $10, $11, $12) RETURNING *`,
-      [id, reservation.hotelId, input.reservationCode, number, input.issuerNif, issuedAt, baseCents, iva, ieet, baseCents + iva + ieet, signature, last?.huella ?? null]
+      `INSERT INTO invoices
+         (id, hotel_id, reservation_code, number, series, number_seq, issuer_nif, issued_at,
+          base_cents, iva_cents, ieet_cents, total_cents, huella, prev_huella,
+          category, nights, guests, exempt_guests)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8::timestamptz, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+       RETURNING *`,
+      [
+        id, reservation.hotelId, input.reservationCode, number, input.series, numberSeq, input.issuerNif,
+        issuedAt, baseCents, iva, ieet, baseCents + iva + ieet, signature, last?.huella ?? null,
+        input.category, nights, guests, input.exemptGuests
+      ]
     );
     reply.code(201);
     return row;
+  });
+
+  app.post<{ Params: { id: string }; Body: unknown }>('/invoices/:id/rectifications', async (request, reply) => {
+    const original = await db.queryOne('SELECT * FROM invoices WHERE id = $1 AND kind = \'invoice\' AND status = \'issued\'', [
+      request.params.id
+    ]);
+    if (!original) throw NotFoundError(`issued invoice ${request.params.id} not found`);
+    const input = z.object({ reason: z.string().min(1) }).parse(request.body);
+    const rectified = await db.queryOne("SELECT id FROM invoices WHERE rectifies_invoice_id = $1 AND kind = 'rectification'", [
+      original.id
+    ]);
+    if (rectified) throw ConflictError(`invoice ${String(original.number)} already rectified`);
+
+    const year = new Date().getUTCFullYear();
+    const { number, numberSeq } = await nextInvoiceNumber(db, original.hotel_id as string, 'R', year);
+    const last = await db.queryOne<{ huella: string }>('SELECT huella FROM invoices ORDER BY issued_at DESC LIMIT 1');
+    const issuedAt = new Date().toISOString();
+    const baseCents = -Number(original.base_cents);
+    const ivaCents = -Number(original.iva_cents);
+    const ieetCents = -Number(original.ieet_cents);
+    const signature = huella(last?.huella ?? null, {
+      id: number,
+      issuerNif: String(original.issuer_nif),
+      issuedAt,
+      baseCents
+    });
+    const id = randomUUID();
+    const row = await db.queryOne(
+      `INSERT INTO invoices
+         (id, hotel_id, reservation_code, number, series, number_seq, issuer_nif, issued_at,
+          base_cents, iva_cents, ieet_cents, total_cents, huella, prev_huella,
+          kind, status, rectifies_invoice_id, category, nights, guests, exempt_guests)
+       VALUES ($1, $2, $3, $4, 'R', $5, $6, $7::timestamptz, $8, $9, $10, $11, $12, $13,
+               'rectification', 'issued', $14, $15, $16, $17, $18)
+       RETURNING *`,
+      [
+        id, original.hotel_id, original.reservation_code, number, numberSeq, original.issuer_nif,
+        issuedAt, baseCents, ivaCents, ieetCents, baseCents + ivaCents + ieetCents, signature,
+        last?.huella ?? null, original.id, original.category, original.nights, original.guests, original.exempt_guests
+      ]
+    );
+    await db.query("UPDATE invoices SET status = 'rectified' WHERE id = $1", [original.id]);
+    reply.code(201);
+    return { rectification: row, rectified: original.number, reason: input.reason };
+  });
+
+  app.get<{ Params: { hotelId: string }; Querystring: unknown }>('/hotels/:hotelId/invoices', async (request) => {
+    const query = z
+      .object({ kind: z.enum(['invoice', 'rectification']).optional(), status: z.string().optional() })
+      .parse(request.query);
+    return cast(
+      await db.query(
+        `SELECT * FROM invoices
+         WHERE hotel_id = $1 AND ($2::text IS NULL OR kind = $2) AND ($3::text IS NULL OR status = $3)
+         ORDER BY issued_at DESC LIMIT 200`,
+        [request.params.hotelId, query.kind ?? null, query.status ?? null]
+      )
+    );
   });
 
   app.get<{ Params: { id: string } }>('/invoices/:id', async (request) => {
@@ -129,6 +211,13 @@ export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClien
     if (!invoice) throw NotFoundError(`invoice ${request.params.id} not found`);
     reply.header('content-type', 'application/xml; charset=utf-8');
     return facturaeXml(invoice);
+  });
+
+  app.get<{ Params: { id: string } }>('/invoices/:id/print', async (request, reply) => {
+    const invoice = await db.queryOne('SELECT * FROM invoices WHERE id = $1', [request.params.id]);
+    if (!invoice) throw NotFoundError(`invoice ${request.params.id} not found`);
+    reply.header('content-type', 'text/html; charset=utf-8');
+    return invoiceHtml(invoice);
   });
 
   app.get<{ Params: { id: string } }>('/invoices/:id/verify', async (request) => {

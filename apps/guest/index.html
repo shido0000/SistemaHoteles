@@ -12,6 +12,15 @@
       .error { color: #b91c1c; }
       .key { background: #eff6ff; border: 1px solid #3b82f6; border-radius: 8px; padding: 1rem; margin-top: 1rem; text-align: center; font-size: 1.5rem; letter-spacing: 0.3em; }
       #ocr-status { font-size: 0.85rem; color: #6b7280; }
+      .section { background: #f9fafb; border: 1px solid #e5e7eb; border-radius: 8px; padding: 0.75rem; margin-top: 1rem; }
+      .section h3 { margin: 0 0 0.5rem; font-size: 1rem; }
+      .upsell { display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; padding: 0.4rem 0; border-bottom: 1px dashed #e5e7eb; }
+      .chat-log { max-height: 220px; overflow-y: auto; font-size: 0.9rem; }
+      .chat-msg { padding: 0.35rem 0.5rem; border-radius: 8px; margin: 0.25rem 0; max-width: 85%; }
+      .chat-guest { background: #dbeafe; margin-left: auto; text-align: right; }
+      .chat-staff { background: #f1f5f9; }
+      .chat-row { display: flex; gap: 0.5rem; margin-top: 0.5rem; }
+      .chat-row input { flex: 1; }
     </style>
   </head>
   <body>
@@ -122,10 +131,90 @@
               } else {
                 app.appendChild(el('p', {}, 'Recoge tu llave en recepción.'));
               }
+              renderExtras(checkin, app);
             })
             .catch(function (err) { renderError(err.message); });
         });
         app.appendChild(form);
+      }
+
+      function renderExtras(checkin, app) {
+        var code = checkin.reservation_code;
+
+        var upsellSection = el('div', { class: 'section' });
+        upsellSection.appendChild(el('h3', {}, 'Mejora tu estancia'));
+        fetch(API + '/checkin/hotels/' + checkin.hotel_id + '/upsells')
+          .then(function (r) { return r.ok ? r.json() : []; })
+          .catch(function () { return []; })
+          .then(function (upsells) {
+            if (!upsells.length) {
+              upsellSection.appendChild(el('p', { class: 'muted' }, 'No hay servicios disponibles ahora mismo.'));
+              return;
+            }
+            upsells.forEach(function (u) {
+              var row = el('div', { class: 'upsell' });
+              row.appendChild(el('span', {}, u.name + ' — ' + (u.price_cents / 100).toFixed(2) + ' €'));
+              var btn = el('button', { type: 'button' }, 'Añadir');
+              btn.addEventListener('click', function () {
+                btn.disabled = true;
+                fetch(API + '/checkin/reservations/' + code + '/upsells/' + u.id + '/order', { method: 'POST' })
+                  .then(function (r) {
+                    if (!r.ok) throw new Error('No se pudo añadir');
+                    btn.textContent = 'Añadido ✓';
+                  })
+                  .catch(function () {
+                    btn.disabled = false;
+                    btn.textContent = 'Reintentar';
+                  });
+              });
+              row.appendChild(btn);
+              upsellSection.appendChild(row);
+            });
+          });
+        app.appendChild(upsellSection);
+
+        var chatSection = el('div', { class: 'section' });
+        chatSection.appendChild(el('h3', {}, 'Chat con recepción'));
+        var log = el('div', { class: 'chat-log' });
+        var input = el('input', { placeholder: 'Escribe un mensaje…' });
+        var send = el('button', { type: 'button' }, 'Enviar');
+        var row = el('div', { class: 'chat-row' });
+        row.appendChild(input);
+        row.appendChild(send);
+        chatSection.appendChild(log);
+        chatSection.appendChild(row);
+        app.appendChild(chatSection);
+
+        function refresh() {
+          fetch(API + '/messaging/reservations/' + code + '/chat')
+            .then(function (r) { return r.ok ? r.json() : []; })
+            .catch(function () { return []; })
+            .then(function (msgs) {
+              log.innerHTML = '';
+              (msgs || []).forEach(function (m) {
+                log.appendChild(el('div', { class: 'chat-msg ' + (m.direction === 'guest_to_staff' ? 'chat-guest' : 'chat-staff') }, m.body));
+              });
+              log.scrollTop = log.scrollHeight;
+            });
+        }
+        refresh();
+        setInterval(refresh, 5000);
+
+        function sendMsg() {
+          var body = input.value.trim();
+          if (!body) return;
+          send.disabled = true;
+          fetch(API + '/messaging/reservations/' + code + '/chat', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ body: body, direction: 'guest_to_staff' })
+          })
+            .then(function (r) { if (!r.ok) throw new Error('Error'); input.value = ''; refresh(); })
+            .catch(function () {})
+            .then(function () { send.disabled = false; });
+        }
+        send.addEventListener('click', sendMsg);
+        input.addEventListener('keydown', function (e) { if (e.key === 'Enter') sendMsg(); });
       }
 
       if (!token) {
@@ -138,8 +227,10 @@
           })
           .then(function (checkin) {
             if (checkin.status === 'completed') {
-              document.getElementById('app').innerHTML = '';
-              document.getElementById('app').appendChild(el('p', { class: 'ok' }, 'Este check-in ya está completado.'));
+              var app = document.getElementById('app');
+              app.innerHTML = '';
+              app.appendChild(el('p', { class: 'ok' }, 'Este check-in ya está completado.'));
+              renderExtras(checkin, app);
             } else {
               renderForm(checkin);
             }

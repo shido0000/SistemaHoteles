@@ -41,14 +41,15 @@ async function main() {
   const channel = await api(CM, 'POST', '/channels', { name: 'Booking.com', ota: 'booking_com' });
   const channelId = channel.json.id;
 
+  const externalCode = `BKG-${Date.now()}`;
   const webhook = await api(CM, 'POST', `/webhooks/${channelId}/bookings`, {
-    externalCode: 'BKG-123456789', hotelId, roomTypeId, checkIn: '2026-06-01', checkOut: '2026-06-03',
+    externalCode, hotelId, roomTypeId, checkIn: '2026-06-01', checkOut: '2026-06-03',
     guest: { email: 'marie@example.fr', firstName: 'Marie', lastName: 'Dubois', language: 'fr' }
   });
   assertEq(webhook.status, 201, 'OTA webhook creates reservation in PMS');
 
   const dup = await api(CM, 'POST', `/webhooks/${channelId}/bookings`, {
-    externalCode: 'BKG-123456789', hotelId, roomTypeId, checkIn: '2026-06-01', checkOut: '2026-06-03',
+    externalCode, hotelId, roomTypeId, checkIn: '2026-06-01', checkOut: '2026-06-03',
     guest: { email: 'marie@example.fr', firstName: 'Marie', lastName: 'Dubois' }
   });
   assertEq(dup.json.status, 'duplicate_ignored', 'OTA duplicate webhook ignored');

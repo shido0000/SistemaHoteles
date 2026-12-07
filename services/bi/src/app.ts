@@ -20,6 +20,75 @@ interface ReservationLite {
 const BLOCKING = new Set(['pending', 'confirmed', 'checked_in', 'checked_out']);
 
 export async function registerRoutes(app: FastifyInstance, pms: PmsClient, cache: Cache, revenue?: PmsClient): Promise<void> {
+  app.get<{ Querystring: unknown }>('/chain/kpis', async (request) => {
+    const query = z.object({ from: isoDate, to: isoDate }).parse(request.query);
+    if (query.to <= query.from) throw ValidationError('to must be after from');
+    const nights = nightsBetween(query.from, query.to);
+    const hotels = await pms.request<Array<{ id: string; name: string; city?: string | null }>>('GET', '/hotels');
+    const perHotel: Array<Record<string, unknown>> = [];
+    let roomsAvailable = 0;
+    let roomsSold = 0;
+    let roomRevenueCents = 0;
+    let guestsNights = 0;
+    for (const hotel of hotels) {
+      const [roomTypes, reservations] = await cachedJson(
+        cache,
+        `chain:${hotel.id}:${query.from}:${query.to}`,
+        60,
+        async () =>
+          await Promise.all([
+            pms.request<Array<Record<string, unknown>>>('GET', `/hotels/${hotel.id}/room-types`),
+            pms.request<Array<ReservationLite>>('GET', `/hotels/${hotel.id}/reservations?from=${query.from}&to=${query.to}`)
+          ])
+      );
+      const hotelRoomsAvailable = roomTypes.reduce((acc, rt) => acc + Number(rt.total_rooms) * nights.length, 0);
+      let hotelRoomsSold = 0;
+      let hotelRevenueCents = 0;
+      for (const res of reservations) {
+        if (!BLOCKING.has(res.status)) continue;
+        const stayNights = nightsBetween(res.checkIn, res.checkOut);
+        const overlap = stayNights.filter((n) => n >= query.from && n < query.to);
+        for (const night of overlap) {
+          hotelRoomsSold += 1;
+          hotelRevenueCents += Math.round(res.totalCents / stayNights.length);
+        }
+      }
+      roomsAvailable += hotelRoomsAvailable;
+      roomsSold += hotelRoomsSold;
+      roomRevenueCents += hotelRevenueCents;
+      for (const res of reservations) {
+        if (BLOCKING.has(res.status)) {
+          const stayNights = nightsBetween(res.checkIn, res.checkOut);
+          guestsNights += (res.adults + res.children) * stayNights.filter((n) => n >= query.from && n < query.to).length;
+        }
+      }
+      perHotel.push({
+        hotelId: hotel.id,
+        hotelName: hotel.name,
+        occupancyPct: occupancyPct(hotelRoomsSold, hotelRoomsAvailable),
+        adrCents: adrCents(hotelRevenueCents, hotelRoomsSold),
+        revparCents: revparCents(hotelRevenueCents, hotelRoomsAvailable),
+        roomsSold: hotelRoomsSold,
+        roomsAvailable: hotelRoomsAvailable,
+        roomRevenueCents: hotelRevenueCents
+      });
+    }
+    return {
+      from: query.from,
+      to: query.to,
+      hotelCount: hotels.length,
+      totals: {
+        occupancyPct: occupancyPct(roomsSold, roomsAvailable),
+        adrCents: adrCents(roomRevenueCents, roomsSold),
+        revparCents: revparCents(roomRevenueCents, roomsAvailable),
+        roomsSold,
+        roomsAvailable,
+        roomRevenueCents,
+        guestsNights
+      },
+      perHotel: perHotel.sort((a, b) => Number(b.roomRevenueCents) - Number(a.roomRevenueCents))
+    };
+  });
   app.get<{ Params: { hotelId: string }; Querystring: unknown }>('/hotels/:hotelId/kpis', async (request) => {
     const query = z.object({ from: isoDate, to: isoDate }).parse(request.query);
     if (query.to <= query.from) throw ValidationError('to must be after from');

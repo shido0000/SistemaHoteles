@@ -4,9 +4,14 @@ import type { Db } from './db';
 import { registerCatalogRoutes } from './routes/catalog';
 import { registerReservationRoutes } from './routes/reservations';
 import { registerAvailabilityRoutes } from './routes/availability';
+import { registerOnboardingRoutes, linkParty } from './routes/onboarding';
 
 export function buildApp(db: Db, options: { apiKey?: string } = {}): FastifyInstance {
   const app = Fastify({ logger: false });
+
+  app.addContentTypeParser('text/csv', { parseAs: 'string' }, (_request, body, done) => {
+    done(null, body);
+  });
 
   app.addHook('onRequest', async (request, reply) => {
     if (request.url === '/healthz') return;
@@ -37,6 +42,7 @@ export function buildApp(db: Db, options: { apiKey?: string } = {}): FastifyInst
   registerCatalogRoutes(app, db);
   registerReservationRoutes(app, db);
   registerAvailabilityRoutes(app, db);
+  registerOnboardingRoutes(app, db);
 
   return app;
 }

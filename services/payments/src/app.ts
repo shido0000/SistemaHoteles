@@ -103,6 +103,66 @@ export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClien
     return { intent: row, refundedCents: refundAmount };
   });
 
+  app.post<{ Body: unknown }>('/deposits', async (request, reply) => {
+    const input = z
+      .object({
+        reservationCode: z.string().min(1),
+        hotelId: z.string().uuid(),
+        amountCents: z.coerce.number().int().min(1),
+        method: z.enum(['card', 'transfer', 'ota_virtual_card']).default('card')
+      })
+      .parse(request.body);
+    const intentId = randomUUID();
+    await db.query(
+      'INSERT INTO payment_intents (id, reservation_code, hotel_id, amount_cents) VALUES ($1, $2, $3, $4)',
+      [intentId, input.reservationCode, input.hotelId, input.amountCents]
+    );
+    await db.query('INSERT INTO payment_transactions (id, intent_id, type, amount_cents) VALUES ($1, $2, $3, $4)', [
+      randomUUID(), intentId, 'authorize', input.amountCents
+    ]);
+    await db.query("UPDATE payment_intents SET status = 'authorized' WHERE id = $1", [intentId]);
+    await db.query('INSERT INTO payment_transactions (id, intent_id, type, amount_cents) VALUES ($1, $2, $3, $4)', [
+      randomUUID(), intentId, 'capture', input.amountCents
+    ]);
+    await db.query("UPDATE payment_intents SET status = 'captured' WHERE id = $1", [intentId]);
+
+    const depositId = randomUUID();
+    const deposit = await db.queryOne(
+      `INSERT INTO deposits (id, reservation_code, hotel_id, amount_cents, intent_id)
+       VALUES ($1, $2, $3, $4, $5) RETURNING *`,
+      [depositId, input.reservationCode, input.hotelId, input.amountCents, intentId]
+    );
+    await pms.request('POST', `/reservations/${input.reservationCode}/payments`, {
+      amountCents: input.amountCents,
+      method: input.method,
+      pspIntentId: intentId
+    });
+    reply.code(201);
+    return deposit;
+  });
+
+  app.get<{ Params: { code: string } }>('/deposits/reservation/:code', async (request) => {
+    return cast(await db.query('SELECT * FROM deposits WHERE reservation_code = $1 ORDER BY created_at', [request.params.code]));
+  });
+
+  app.post<{ Params: { id: string }; Body: unknown }>('/deposits/:id/refund', async (request) => {
+    const deposit = await db.queryOne('SELECT * FROM deposits WHERE id = $1', [request.params.id]);
+    if (!deposit) throw NotFoundError(`deposit ${request.params.id} not found`);
+    if (deposit.status === 'refunded') throw ConflictError('deposit already refunded');
+    const remaining = Number(deposit.amount_cents) - Number(deposit.applied_cents);
+    if (remaining <= 0) throw ConflictError('deposit fully applied, issue a rectification instead');
+    const refundInput = z.object({ amountCents: z.coerce.number().int().min(1).optional() }).parse(request.body ?? {});
+    const refundAmount = Math.min(refundInput.amountCents ?? remaining, remaining);
+    await db.query('INSERT INTO payment_transactions (id, intent_id, type, amount_cents) VALUES ($1, $2, $3, $4)', [
+      randomUUID(), deposit.intent_id, 'refund', refundAmount
+    ]);
+    const row = await db.queryOne(
+      "UPDATE deposits SET status = CASE WHEN $2::int >= amount_cents - applied_cents THEN 'refunded' ELSE 'partially_refunded' END WHERE id = $1 RETURNING *",
+      [deposit.id, refundAmount]
+    );
+    return { deposit: row, refundedCents: refundAmount };
+  });
+
   app.post<{ Params: { hotelId: string }; Body: unknown }>('/hotels/:hotelId/remittances', async (request, reply) => {
     const input = z
       .object({
