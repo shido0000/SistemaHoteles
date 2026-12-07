@@ -8,6 +8,22 @@ on:
 jobs:
   build-test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: sistema
+          POSTGRES_PASSWORD: sistema
+          POSTGRES_DB: sistema_hoteles
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sistema -d sistema_hoteles"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://sistema:sistema@localhost:5432/sistema_hoteles
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -15,7 +31,17 @@ jobs:
           node-version: 22
       - run: npm install
       - run: npm run build
-      - run: npm test
+      - name: Unit + integration tests
+        run: |
+          npm test -w @sistema/shared
+          npm test -w @sistema/service-kit
+          npm test -w @sistema/core-pms
+          npm test -w @sistema/crm
+          npm test -w @sistema/gateway
+      - name: Coverage (unit tests)
+        run: node --test --experimental-test-coverage packages/shared/dist/test/*.test.js packages/service-kit/dist/test/*.test.js
+      - name: Build admin app
+        run: npm run build -w @sistema/admin-app
 
   smoke:
     runs-on: ubuntu-latest
@@ -46,16 +72,18 @@ jobs:
       - run: npm run build
       - name: Start services
         run: |
-          for svc in core-pms booking-engine channel-manager revenue payments ops fnb leisure crm messaging checkin finance hr bi hub infra; do
+          for svc in core-pms booking-engine channel-manager revenue payments ops fnb leisure crm messaging checkin finance hr bi hub infra gateway dw; do
             case $svc in
               core-pms) port=3001;; booking-engine) port=3002;; channel-manager) port=3003;; revenue) port=3004;;
               payments) port=3005;; ops) port=3006;; fnb) port=3007;; leisure) port=3008;; crm) port=3009;;
               messaging) port=3010;; checkin) port=3011;; finance) port=3012;; hr) port=3013;; bi) port=3014;;
-              hub) port=3015;; infra) port=3016;;
+              hub) port=3015;; infra) port=3016;; gateway) port=3017;; dw) port=3018;;
             esac
-            (cd services/$svc && DATABASE_URL=$DATABASE_URL PORT=$port PMS_BASE_URL=$PMS_BASE_URL node dist/server.js > /tmp/$svc.log 2>&1 &)
+            extra=""
+            if [ "$svc" = "gateway" ]; then extra="JWT_SECRET=ci-secret"; fi
+            (cd services/$svc && eval "DATABASE_URL=$DATABASE_URL PORT=$port PMS_BASE_URL=$PMS_BASE_URL $extra node dist/server.js > /tmp/$svc.log 2>&1 &")
           done
-          sleep 6
+          sleep 8
       - name: Smoke PMS lifecycle
         run: node scripts/smoke.js
       - name: Smoke E2E booking + channel manager
@@ -68,9 +96,13 @@ jobs:
         run: node scripts/smoke-phase4.js
       - name: Smoke Phases 5-6 (finance + hr + bi + hub + infra)
         run: node scripts/smoke-phase5-6.js
+      - name: Smoke platform (gateway + dw + forecast + backoff + alerts)
+        env:
+          JWT_SECRET: ci-secret
+        run: node scripts/smoke-platform.js
       - name: Print service logs on failure
         if: failure()
         run: |
-          for svc in core-pms booking-engine channel-manager revenue payments ops fnb leisure crm messaging checkin finance hr bi hub infra; do
+          for svc in core-pms booking-engine channel-manager revenue payments ops fnb leisure crm messaging checkin finance hr bi hub infra gateway dw; do
             echo "=== $svc ==="; tail -20 /tmp/$svc.log || true
           done

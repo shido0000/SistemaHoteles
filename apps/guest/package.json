@@ -1,0 +1,6 @@
+{
+  "name": "@sistema/guest-app",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Web de huésped: check-in digital con OCR opcional y llave móvil"
+}

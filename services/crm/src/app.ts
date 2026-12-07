@@ -15,14 +15,14 @@ export async function upsertProfile(db: Db, pms: PmsClient, hotelId: string, gue
     [hotelId, guestId]
   );
   if (existing) {
-    await db.query('UPDATE profiles SET stays = stays + 1 WHERE id = $1', [existing.id]);
+    await db.query('UPDATE profiles SET stays = stays + 1, last_seen_at = now() WHERE id = $1', [existing.id]);
     return existing.id;
   }
   const guest = await pms.request<Record<string, unknown>>('GET', `/guests/${guestId}`);
   const id = randomUUID();
   await db.query(
-    `INSERT INTO profiles (id, hotel_id, pms_guest_id, email, first_name, last_name, language, stays)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, 1)
+    `INSERT INTO profiles (id, hotel_id, pms_guest_id, email, first_name, last_name, language, stays, last_seen_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, 1, now())
      ON CONFLICT (hotel_id, pms_guest_id) DO NOTHING`,
     [id, hotelId, guestId, guest.email ?? null, guest.first_name ?? null, guest.last_name ?? null, guest.language ?? null]
   );
@@ -222,6 +222,80 @@ export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClien
     ]);
     const row = await db.queryOne('SELECT * FROM loyalty_accounts WHERE id = $1', [account.id]);
     return row;
+  });
+
+  app.post<{ Params: { id: string }; Body: unknown }>('/profiles/:id/consents', async (request, reply) => {
+    const input = z
+      .object({
+        consentType: z.enum(['marketing', 'profiling', 'third_party_sharing']),
+        granted: z.coerce.boolean(),
+        source: z.string().optional()
+      })
+      .parse(request.body);
+    const profile = await db.queryOne('SELECT id FROM profiles WHERE id = $1', [request.params.id]);
+    if (!profile) throw NotFoundError(`profile ${request.params.id} not found`);
+    const row = await db.queryOne(
+      `INSERT INTO consents (id, profile_id, consent_type, granted, source)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (profile_id, consent_type) DO UPDATE SET granted = EXCLUDED.granted, source = EXCLUDED.source, created_at = now()
+       RETURNING *`,
+      [randomUUID(), request.params.id, input.consentType, input.granted, input.source ?? null]
+    );
+    reply.code(201);
+    return row;
+  });
+
+  app.get<{ Params: { id: string } }>('/profiles/:id/consents', async (request) => {
+    const profile = await db.queryOne('SELECT id FROM profiles WHERE id = $1', [request.params.id]);
+    if (!profile) throw NotFoundError(`profile ${request.params.id} not found`);
+    return cast(await db.query('SELECT * FROM consents WHERE profile_id = $1 ORDER BY created_at DESC', [request.params.id]));
+  });
+
+  app.get<{ Params: { id: string } }>('/profiles/:id/export', async (request) => {
+    const profile = await db.queryOne('SELECT * FROM profiles WHERE id = $1', [request.params.id]);
+    if (!profile) throw NotFoundError(`profile ${request.params.id} not found`);
+    const [consents, segments, loyalty, ledger, reviews] = await Promise.all([
+      db.query('SELECT * FROM consents WHERE profile_id = $1', [request.params.id]),
+      db.query('SELECT s.* FROM segment_members m JOIN segments s ON s.id = m.segment_id WHERE m.profile_id = $1', [request.params.id]),
+      db.queryOne('SELECT * FROM loyalty_accounts WHERE profile_id = $1', [request.params.id]),
+      db.query(
+        'SELECT l.* FROM loyalty_ledger l JOIN loyalty_accounts a ON a.id = l.account_id WHERE a.profile_id = $1',
+        [request.params.id]
+      ),
+      db.query('SELECT * FROM reviews WHERE profile_id = $1', [request.params.id])
+    ]);
+    return {
+      exportedAt: new Date().toISOString(),
+      profile: cast([profile])[0],
+      consents: cast(consents),
+      segments: cast(segments),
+      loyalty: loyalty ? { account: cast([loyalty])[0], ledger: cast(ledger) } : null,
+      reviews: cast(reviews)
+    };
+  });
+
+  app.post<{ Querystring: { inactiveYears?: string } }>('/admin/anonymize', async (request) => {
+    const input = z
+      .object({ inactiveYears: z.coerce.number().int().min(0).max(100).default(3) })
+      .parse(request.query);
+    const candidates = await db.query(
+      `SELECT id FROM profiles
+       WHERE anonymized_at IS NULL
+         AND (last_seen_at IS NULL OR last_seen_at < now() - ($1 || ' years')::interval)`,
+      [String(input.inactiveYears)]
+    );
+    let anonymized = 0;
+    for (const row of cast<{ id: string }>(candidates)) {
+      await db.query(
+        `UPDATE profiles
+         SET email = NULL, first_name = NULL, last_name = NULL, preferences = '{}'::jsonb,
+             anonymized_at = now()
+         WHERE id = $1`,
+        [row.id]
+      );
+      anonymized += 1;
+    }
+    return { anonymized, inactiveYears: input.inactiveYears };
   });
 
   poller.start();

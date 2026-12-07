@@ -1,15 +1,17 @@
 # SistemaHoteles
 
-Suite hotelera modular para el mercado español (Barcelona/Cataluña): 16 microservicios
+Suite hotelera modular para el mercado español (Barcelona/Cataluña): 18 microservicios
 Node/TypeScript que se interconectan por API y por eventos de dominio para cubrir
 distribución, reservas, revenue, pagos, operaciones, experiencia de huésped,
-finanzas, RRHH, BI, integraciones e infraestructura física.
+finanzas, RRHH, BI, integraciones e infraestructura física, con API Gateway con
+JWT y roles, data warehouse y aplicaciones web.
 
 ## Arquitectura
 
 ```
-huésped ──► booking-engine (:3002) ──┐
-OTA ──► channel-manager (:3003) ─────┼──► core-pms (:3001) ──► PostgreSQL
+navegador ──► apps/admin (React+Vite) ──┐
+huésped ──► apps/guest (check-in web) ──┼──► gateway (:3017, JWT + roles) ──► core-pms (:3001) ──► PostgreSQL
+web del hotel ──► apps/widget ──► booking-engine (:3002) ─┘
                                      │         │
                                      │         └── outbox de eventos (tabla `events`)
                                      └── API REST (Fastify), lógica compartida en @sistema/shared
@@ -18,7 +20,7 @@ core-pms ── eventos ──► ops/crm/messaging/hub (OutboxPoller) ──►
 revenue/payments/ops/fnb/leisure/crm/messaging/checkin/finance/bi ──► PmsClient ──► core-pms
 ```
 
-## Servicios (16)
+## Servicios (18)
 
 | Servicio | Puerto | Responsabilidad |
 |---|---|---|
@@ -38,9 +40,19 @@ revenue/payments/ops/fnb/leisure/crm/messaging/checkin/finance/bi ──► PmsC
 | `bi` | 3014 | KPIs RevPAR/ADR/ocupación por noche y canal, export INE (CSV) |
 | `hub` | 3015 | API keys, suscripciones a webhooks y delivery log con reintento manual |
 | `infra` | 3016 | IoT/BMS (sensores energéticos/ESG), vouchers Wi-Fi y eventos de cerraduras |
+| `gateway` | 3017 | API Gateway: login JWT (scrypt), usuarios/roles (recepción/GO/dirección), proxy reverso a los 17 servicios y auditoría RGPD de accesos |
+| `dw` | 3018 | Data warehouse: hechos de reservas/cargos/sensores, ETL on-demand y dashboards de reservas y ESG |
 
 - **`packages/shared`** — contratos de dominio, eventos, pricing, disponibilidad, IEET, KPIs y Verifactu (funciones puras con tests).
-- **`packages/service-kit`** — kit transversal: `Db` con migraciones por servicio, `runService` (Fastify + healthz + auth), `PmsClient` y `OutboxPoller`.
+- **`packages/service-kit`** — kit transversal: `Db` con migraciones automáticas al arrancar, `runService` (Fastify + healthz + auth + Swagger `/docs` + métricas `/metrics` + logs pino + `x-request-id`), `PmsClient`, `OutboxPoller`, JWT, caché (memoria/Redis) y backoff.
+
+## Aplicaciones (`apps/`)
+
+| App | Descripción |
+|---|---|
+| `apps/admin` | Panel de administración (React + Vite): dashboard KPIs + alertas RevPAR, recepción, housekeeping, finanzas P&L; login JWT contra el gateway |
+| `apps/widget` | Widget de reserva embebible multi-propiedad (un `<script>` para la web del hotel) |
+| `apps/guest` | Web de huésped: check-in digital por token, OCR opcional de documento y mobile key/PIN |
 
 ## Requisitos
 
@@ -74,7 +86,9 @@ Variables de entorno:
 | `DATABASE_URL` | todos | Cadena de conexión PostgreSQL (obligatoria) |
 | `PMS_BASE_URL` | todos menos core-pms | URL del PMS (por defecto `http://localhost:3001`) |
 | `PMS_API_KEY` | todos | Si se define en core-pms, obligatoria como cabecera `x-api-key` en el resto |
-| `PORT` | todos | Puerto de escucha (3001-3016) |
+| `JWT_SECRET` | gateway | Secreto HS256 para los tokens de login del gateway |
+| `REDIS_URL` | opcional | Si se define, la caché de cotizaciones/KPIs usa Redis en vez de memoria |
+| `PORT` | todos | Puerto de escucha (3001-3018) |
 
 ## Ejemplo de flujo completo
 
@@ -115,6 +129,7 @@ node scripts/smoke-phase2.js  # RMS/CRS + pagos
 node scripts/smoke-phase3.js  # housekeeping + F&B + spa/MICE
 node scripts/smoke-phase4.js  # CRM + mensajería + check-in digital
 node scripts/smoke-phase5-6.js# finanzas/RRHH/BI + hub + infra
+node scripts/smoke-platform.js# gateway + dw + forecast + backoff + alertas BI
 ```
 
 ## Roadmap — fases implementadas
@@ -125,3 +140,11 @@ node scripts/smoke-phase5-6.js# finanzas/RRHH/BI + hub + infra
 4. ✅ Fase 4: CRM + loyalty + upselling + mensajería + check-in digital (SES.Hospedajes) + mobile keys
 5. ✅ Fase 5: USALI + Verifactu/Facturae + IEET + RRHH + BI (RevPAR/ADR/INE)
 6. ✅ Fase 6: hub de integraciones (webhooks) + IoT/BMS + Wi-Fi + cerraduras
+7. ✅ Fase 7 — Plataforma y producto: API Gateway (JWT/roles/auditoría RGPD), apps admin/widget/huésped, Swagger por servicio, Prometheus + pino + `x-request-id`, caché de cotizaciones, backoff en webhooks, forecast de demanda + restricciones + overbooking, data warehouse + dashboards ESG, RGPD activo (consentimientos/export/anonimización), tests de integración y de contrato
+
+## Pendiente — integraciones reales (bloque 1)
+
+Conversión de los módulos mock en producto certificado: conector Redsys/Stripe con 3-D Secure,
+Verifactu real contra AEAT con certificado electrónico, envío real del libro de viajeros
+(SES.Hospedajes / Ertzaintza-Mossos), WhatsApp Business API + Twilio SMS, distribución
+SiteMinder/Booking.com XML + iCal de Airbnb, y cerraduras/BMS reales (ASSA ABLOY, Salto, Zennio/KNX).

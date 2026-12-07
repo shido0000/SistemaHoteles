@@ -5,7 +5,8 @@
   "description": "Suite hotelera modular: PMS, booking engine y channel manager",
   "workspaces": [
     "packages/*",
-    "services/*"
+    "services/*",
+    "apps/*"
   ],
   "engines": {
     "node": ">=20"
