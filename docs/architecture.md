@@ -162,6 +162,12 @@ Flujo "walk" entre hoteles hermanos, como en una cadena real:
   (respetando min-stay y closed-to-arrival), traslada los cargos del folio y
   marca la reserva origen como `transferred` (no cuenta como cancelación ni
   bloquea disponibilidad).
+- `GET /guests/search?q=` (core-pms): busca clientes por nombre, email o teléfono
+  en **todos los hoteles** de la cadena, devolviendo el hotel de origen; es la
+  base del buscador global de Recepción.
+- En `apps/admin` (Recepción): buscador global de clientes (con salto al hotel de
+  origen) y formulario de traspaso en el folio (hotel destino, motivo y checkbox
+  obligatorio de consentimiento RGPD).
 - Publica `reservation.transferred`: el CRM crea el perfil en el destino, copia
   VIP/preferencias y **traslada el saldo de loyalty** (ledger con salidas y
   entradas), para que los puntos sigan al huésped como en un programa de cadena.

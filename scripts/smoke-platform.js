@@ -144,6 +144,11 @@ async function main() {
   }
   assertEq(loyaltyMoved, true, 'loyalty balance follows guest to target hotel');
 
+  const search = await api(GATEWAY, 'GET', '/v1/core-pms/guests/search?q=g@example.com', undefined, auth);
+  assertEq(search.status, 200, 'guest search across hotels');
+  assertEq((search.json ?? []).length >= 2, true, 'guest search finds guest in both hotels');
+  assertEq(typeof (search.json ?? [])[0].hotelName, 'string', 'guest search includes hotel name');
+
   // Hub backoff
   const webhook = await api(HUB, 'POST', '/subscriptions', { url: 'http://127.0.0.1:9/nowhere', eventType: 'reservation.created' });
   assertEq(webhook.status, 201, 'hub subscription created');

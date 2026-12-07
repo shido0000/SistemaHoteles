@@ -160,6 +160,7 @@ node scripts/smoke-platform.js# gateway + dw + forecast + backoff + alertas BI
 5. ✅ Fase 5: USALI + Verifactu/Facturae + IEET + RRHH + BI (RevPAR/ADR/INE)
 6. ✅ Fase 6: hub de integraciones (webhooks) + IoT/BMS + Wi-Fi + cerraduras
 7.5 ✅ Traspaso entre hoteles: `POST /reservations/:code/transfer` mueve huésped y reserva a un hotel hermano (valida disponibilidad, mapea la categoría de habitación por código, re-precia con las tarifas destino, traslada el folio) con **consentimiento RGPD obligatorio** (`rgpdConsent`), base legal registrada y auditoría en `reservation_transfers`; el loyalty sigue al huésped y el evento `reservation.transferred` notifica a CRM/mensajería.
+7.6 ✅ Buscador de clientes entre hoteles: `GET /guests/search?q=` (nombre/email/teléfono, con hotel de origen) y en Recepción: búsqueda global, y traspaso de reserva a hotel hermano con checkbox de consentimiento RGPD.
 8. ✅ Fase 7 — Plataforma y producto: API Gateway (JWT/roles/auditoría RGPD, CORS, rate-limit), apps admin (con página de Ingresos: forecast/compset/pickup)/widget/huésped, Swagger por servicio, Prometheus + Grafana + pino + `x-request-id`, caché de cotizaciones, bus de eventos opcional (RabbitMQ) + backoff en webhooks, forecast de demanda + restricciones + overbooking, data warehouse + dashboards ESG, RGPD activo (consentimientos/export/anonimización), tests de integración y de contrato
 
 ## Pendiente — integraciones reales (bloque 1)
