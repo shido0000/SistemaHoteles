@@ -1,0 +1,123 @@
+import { randomUUID, randomInt } from 'node:crypto';
+import type { FastifyInstance } from 'fastify';
+import { z } from 'zod';
+import { cast, Db, PmsClient, ConflictError, NotFoundError } from '@sistema/service-kit';
+
+export function buildSesPayload(input: {
+  reservationCode: string;
+  checkInDate: string;
+  docType: string;
+  docNumber: string;
+  firstName: string;
+  lastName: string;
+  nationality: string;
+  birthdate: string;
+}): Record<string, unknown> {
+  return {
+    codigoEstablecimiento: input.reservationCode,
+    fechaEntrada: input.checkInDate,
+    viajero: {
+      tipoDocumento: input.docType,
+      numeroDocumento: input.docNumber,
+      nombre: input.firstName,
+      apellidos: input.lastName,
+      nacionalidad: input.nationality,
+      fechaNacimiento: input.birthdate
+    }
+  };
+}
+
+export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClient): Promise<void> {
+  app.post<{ Body: unknown }>('/checkins', async (request, reply) => {
+    const input = z.object({ reservationCode: z.string().min(1) }).parse(request.body);
+    const reservation = await pms.request<Record<string, unknown>>('GET', `/reservations/${input.reservationCode}`);
+    const existing = await db.queryOne("SELECT * FROM online_checkins WHERE reservation_code = $1 AND status = 'pending'", [
+      input.reservationCode
+    ]);
+    if (existing) return existing;
+    const id = randomUUID();
+    const token = randomUUID().replace(/-/g, '');
+    const row = await db.queryOne(
+      'INSERT INTO online_checkins (id, hotel_id, reservation_code, token) VALUES ($1, $2, $3, $4) RETURNING *',
+      [id, reservation.hotelId, input.reservationCode, token]
+    );
+    reply.code(201);
+    return row;
+  });
+
+  app.get<{ Params: { token: string } }>('/checkins/:token', async (request) => {
+    const row = await db.queryOne('SELECT * FROM online_checkins WHERE token = $1', [request.params.token]);
+    if (!row) throw NotFoundError(`check-in ${request.params.token} not found`);
+    return row;
+  });
+
+  app.post<{ Params: { token: string }; Body: unknown }>('/checkins/:token/complete', async (request) => {
+    const input = z
+      .object({
+        docType: z.enum(['dni', 'pasaporte', 'nie', 'otro']),
+        docNumber: z.string().min(4),
+        firstName: z.string().min(1),
+        lastName: z.string().min(1),
+        nationality: z.string().length(2),
+        birthdate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/)
+      })
+      .parse(request.body);
+    const checkin = await db.queryOne('SELECT * FROM online_checkins WHERE token = $1', [request.params.token]);
+    if (!checkin) throw NotFoundError(`check-in ${request.params.token} not found`);
+    if (checkin.status === 'completed') throw ConflictError('check-in already completed');
+    const reservation = await pms.request<Record<string, unknown>>('GET', `/reservations/${String(checkin.reservation_code)}`);
+    const sesPayload = buildSesPayload({
+      reservationCode: String(checkin.reservation_code),
+      checkInDate: String(reservation.checkIn),
+      docType: input.docType,
+      docNumber: input.docNumber,
+      firstName: input.firstName,
+      lastName: input.lastName,
+      nationality: input.nationality,
+      birthdate: input.birthdate
+    });
+    const row = await db.queryOne(
+      `UPDATE online_checkins
+       SET status = 'completed', doc_type = $1, doc_number = $2, doc_first_name = $3, doc_last_name = $4,
+           doc_nationality = $5, doc_birthdate = $6::date, ses_payload = $7::jsonb, ses_status = 'submitted', completed_at = now()
+       WHERE id = $8 RETURNING *`,
+      [input.docType, input.docNumber, input.firstName, input.lastName, input.nationality, input.birthdate, JSON.stringify(sesPayload), checkin.id]
+    );
+    await pms.request('POST', `/reservations/${String(checkin.reservation_code)}/check-in`, {});
+    return row;
+  });
+
+  app.get<{ Params: { hotelId: string } }>('/hotels/:hotelId/travellers', async (request) => {
+    return cast(
+      await db.query(
+        `SELECT reservation_code, doc_type, doc_number, doc_first_name, doc_last_name, doc_nationality, doc_birthdate, completed_at
+         FROM online_checkins WHERE hotel_id = $1 AND status = 'completed' ORDER BY completed_at DESC`,
+        [request.params.hotelId]
+      )
+    );
+  });
+
+  app.post<{ Body: unknown }>('/mobile-keys', async (request, reply) => {
+    const input = z.object({ reservationCode: z.string().min(1) }).parse(request.body);
+    const reservation = await pms.request<Record<string, unknown>>('GET', `/reservations/${input.reservationCode}`);
+    if (reservation.status !== 'checked_in') throw ConflictError('mobile key requires an active checked-in reservation');
+    const id = randomUUID();
+    const pin = String(randomInt(0, 1000000)).padStart(6, '0');
+    const expiresAt = new Date(`${String(reservation.checkOut).slice(0, 10)}T12:00:00Z`).toISOString();
+    const row = await db.queryOne(
+      'INSERT INTO mobile_keys (id, hotel_id, reservation_code, pin, expires_at) VALUES ($1, $2, $3, $4, $5) RETURNING id, reservation_code, pin, expires_at, status',
+      [id, reservation.hotelId, input.reservationCode, pin, expiresAt]
+    );
+    reply.code(201);
+    return row;
+  });
+
+  app.get<{ Params: { code: string } }>('/reservations/:code/mobile-key', async (request) => {
+    const row = await db.queryOne(
+      'SELECT id, reservation_code, pin, expires_at, status FROM mobile_keys WHERE reservation_code = $1 ORDER BY created_at DESC LIMIT 1',
+      [request.params.code]
+    );
+    if (!row) throw NotFoundError(`mobile key for reservation ${request.params.code} not found`);
+    return row;
+  });
+}

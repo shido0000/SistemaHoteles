@@ -135,10 +135,49 @@ export async function registerCatalogRoutes(app: FastifyInstance, db: Db): Promi
     return cast(await db.query('SELECT * FROM guests WHERE hotel_id = $1 ORDER BY last_name', [request.params.hotelId]));
   });
 
+  app.get<{ Params: { guestId: string } }>('/guests/:guestId', async (request) => {
+    const guest = await db.queryOne('SELECT * FROM guests WHERE id = $1', [request.params.guestId]);
+    if (!guest) throw NotFoundError(`guest ${request.params.guestId} not found`);
+    return guest;
+  });
+
   app.get('/events', async (request) => {
-    const query = request.query as { limit?: string };
+    const query = request.query as { limit?: string; after?: string };
     const limit = Math.min(Number(query.limit ?? 50) || 50, 200);
+    if (query.after) {
+      const after = Number(query.after) || 0;
+      return cast(
+        await db.query('SELECT id, type, payload, occurred_at FROM events WHERE id > $1 ORDER BY id ASC LIMIT $2', [after, limit])
+      );
+    }
     return cast(await db.query('SELECT id, type, payload, occurred_at FROM events ORDER BY id DESC LIMIT $1', [limit]));
+  });
+
+  app.patch<{ Params: { roomId: string }; Body: unknown }>('/rooms/:roomId/status', async (request) => {
+    const input = z.object({ status: z.enum(['clean', 'dirty', 'occupied', 'out_of_service']) }).parse(request.body);
+    const room = await db.queryOne('SELECT * FROM rooms WHERE id = $1', [request.params.roomId]);
+    if (!room) throw NotFoundError(`room ${request.params.roomId} not found`);
+    const row = await db.queryOne('UPDATE rooms SET status = $1 WHERE id = $2 RETURNING *', [input.status, request.params.roomId]);
+    return row;
+  });
+
+  app.patch<{ Params: { ratePlanId: string }; Body: unknown }>('/rate-plans/:ratePlanId', async (request) => {
+    const input = z
+      .object({
+        basePriceCents: z.coerce.number().int().min(0).optional(),
+        name: z.string().min(1).optional()
+      })
+      .parse(request.body);
+    if (input.basePriceCents === undefined && input.name === undefined) {
+      throw ValidationError('nothing to update');
+    }
+    const plan = await db.queryOne('SELECT * FROM rate_plans WHERE id = $1', [request.params.ratePlanId]);
+    if (!plan) throw NotFoundError(`rate plan ${request.params.ratePlanId} not found`);
+    const row = await db.queryOne(
+      'UPDATE rate_plans SET base_price_cents = COALESCE($1, base_price_cents), name = COALESCE($2, name) WHERE id = $3 RETURNING *',
+      [input.basePriceCents ?? null, input.name ?? null, request.params.ratePlanId]
+    );
+    return row;
   });
 }
 

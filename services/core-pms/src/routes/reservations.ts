@@ -35,6 +35,11 @@ function cast<T>(rows: QueryRow[]): T[] {
   return rows as unknown as T[];
 }
 
+function isoDay(value: unknown): string {
+  if (value instanceof Date) return value.toISOString().slice(0, 10);
+  return String(value).slice(0, 10);
+}
+
 function serializeReservation(row: QueryRow) {
   return {
     id: row.id,
@@ -45,8 +50,8 @@ function serializeReservation(row: QueryRow) {
     ratePlanId: row.rate_plan_id,
     channel: row.channel,
     status: row.status,
-    checkIn: row.check_in,
-    checkOut: row.check_out,
+    checkIn: isoDay(row.check_in),
+    checkOut: isoDay(row.check_out),
     adults: row.adults,
     children: row.children,
     totalCents: row.total_cents,
@@ -144,10 +149,46 @@ export async function registerReservationRoutes(app: FastifyInstance, db: Db): P
     return serializeReservation(reservation);
   });
 
+  app.get<{ Params: { hotelId: string }; Querystring: unknown }>('/hotels/:hotelId/reservations', async (request) => {
+    const hotel = await db.queryOne('SELECT id FROM hotels WHERE id = $1', [request.params.hotelId]);
+    if (!hotel) throw NotFoundError(`hotel ${request.params.hotelId} not found`);
+    const query = z
+      .object({
+        from: isoDate.optional(),
+        to: isoDate.optional(),
+        status: z.enum(['pending', 'confirmed', 'checked_in', 'checked_out', 'cancelled']).optional()
+      })
+      .parse(request.query);
+    const rows = await db.query(
+      `SELECT * FROM reservations
+       WHERE hotel_id = $1
+         AND ($2::date IS NULL OR check_out > $2::date)
+         AND ($3::date IS NULL OR check_in < $3::date)
+         AND ($4::text IS NULL OR status = $4)
+       ORDER BY check_in ASC, created_at ASC`,
+      [request.params.hotelId, query.from ?? null, query.to ?? null, query.status ?? null]
+    );
+    return cast<QueryRow>(rows).map(serializeReservation);
+  });
+
+  app.get<{ Params: { id: string } }>('/reservations/by-id/:id', async (request) => {
+    const reservation = await db.queryOne('SELECT * FROM reservations WHERE id = $1', [request.params.id]);
+    if (!reservation) throw NotFoundError(`reservation ${request.params.id} not found`);
+    return serializeReservation(reservation);
+  });
+
   app.get<{ Params: { code: string } }>('/reservations/:code', async (request) => {
     const reservation = await requireReservation(db, request.params.code);
     const charges = await db.query('SELECT * FROM reservation_charges WHERE reservation_id = $1 ORDER BY posted_at', [reservation.id]);
-    return { ...serializeReservation(reservation), charges: cast(charges) };
+    return {
+      ...serializeReservation(reservation),
+      charges: cast<{ id: string; description: string; amount_cents: number; posted_at: string }>(charges).map((c) => ({
+        id: c.id,
+        description: c.description,
+        amountCents: c.amount_cents,
+        postedAt: c.posted_at
+      }))
+    };
   });
 
   app.post<{ Params: { code: string }; Body: unknown }>('/reservations/:code/check-in', async (request) => {

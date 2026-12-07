@@ -1,0 +1,26 @@
+FROM node:22-alpine AS build
+ARG SERVICE_NAME
+ENV SERVICE_NAME=${SERVICE_NAME}
+WORKDIR /app
+COPY package.json tsconfig.base.json ./
+COPY packages/shared/package.json packages/shared/
+COPY packages/service-kit/package.json packages/service-kit/
+COPY services/${SERVICE_NAME}/package.json services/${SERVICE_NAME}/
+RUN npm install --workspaces --include-workspace-root
+COPY tsconfig.base.json ./
+COPY packages/shared packages/shared
+COPY packages/service-kit packages/service-kit
+COPY services/${SERVICE_NAME} services/${SERVICE_NAME}
+RUN npm run build -w @sistema/shared && npm run build -w @sistema/service-kit && npm run build -w @sistema/${SERVICE_NAME}
+
+FROM node:22-alpine
+ARG SERVICE_NAME
+ENV SERVICE_NAME=${SERVICE_NAME}
+WORKDIR /app
+ENV NODE_ENV=production
+COPY --from=build /app/node_modules ./node_modules
+COPY --from=build /app/packages/shared ./packages/shared
+COPY --from=build /app/packages/service-kit ./packages/service-kit
+COPY --from=build /app/services/${SERVICE_NAME} ./services/${SERVICE_NAME}
+WORKDIR /app/services/${SERVICE_NAME}
+CMD ["node", "dist/server.js"]
