@@ -1,6 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { adrCents, occupancyPct, revparCents, nightsBetween } from '@sistema/shared';
+import { cachedJson, type Cache } from '@sistema/service-kit';
 import { PmsClient, ValidationError } from '@sistema/service-kit';
 
 const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'expected YYYY-MM-DD');
@@ -18,15 +19,21 @@ interface ReservationLite {
 
 const BLOCKING = new Set(['pending', 'confirmed', 'checked_in', 'checked_out']);
 
-export async function registerRoutes(app: FastifyInstance, pms: PmsClient): Promise<void> {
+export async function registerRoutes(app: FastifyInstance, pms: PmsClient, cache: Cache): Promise<void> {
   app.get<{ Params: { hotelId: string }; Querystring: unknown }>('/hotels/:hotelId/kpis', async (request) => {
     const query = z.object({ from: isoDate, to: isoDate }).parse(request.query);
     if (query.to <= query.from) throw ValidationError('to must be after from');
     const nights = nightsBetween(query.from, query.to);
-    const [roomTypes, reservations] = await Promise.all([
-      pms.request<Array<Record<string, unknown>>>('GET', `/hotels/${request.params.hotelId}/room-types`),
-      pms.request<Array<ReservationLite>>('GET', `/hotels/${request.params.hotelId}/reservations?from=${query.from}&to=${query.to}`)
-    ]);
+    const [roomTypes, reservations] = await cachedJson(
+      cache,
+      `kpis:${request.params.hotelId}:${query.from}:${query.to}`,
+      60,
+      async () =>
+        await Promise.all([
+          pms.request<Array<Record<string, unknown>>>('GET', `/hotels/${request.params.hotelId}/room-types`),
+          pms.request<Array<ReservationLite>>('GET', `/hotels/${request.params.hotelId}/reservations?from=${query.from}&to=${query.to}`)
+        ])
+    );
     const roomsAvailable = roomTypes.reduce((acc, rt) => acc + Number(rt.total_rooms) * nights.length, 0);
     let roomsSold = 0;
     let roomRevenueCents = 0;
@@ -94,5 +101,44 @@ export async function registerRoutes(app: FastifyInstance, pms: PmsClient): Prom
     ].join('\n');
     reply.header('content-type', 'text/csv; charset=utf-8');
     return csv;
+  });
+
+  app.get<{ Params: { hotelId: string }; Querystring: unknown }>('/hotels/:hotelId/alerts', async (request) => {
+    const input = z
+      .object({
+        revparBelowCents: z.coerce.number().int().min(1).default(5000),
+        from: isoDate.optional(),
+        to: isoDate.optional()
+      })
+      .parse(request.query);
+    const to = input.to ?? new Date().toISOString().slice(0, 10);
+    const fromDate = new Date(`${to}T00:00:00Z`);
+    fromDate.setUTCDate(fromDate.getUTCDate() - 30);
+    const from = input.from ?? fromDate.toISOString().slice(0, 10);
+    if (to <= from) throw ValidationError('to must be after from');
+    const nights = nightsBetween(from, to);
+    const [roomTypes, reservations] = await Promise.all([
+      pms.request<Array<Record<string, unknown>>>('GET', `/hotels/${request.params.hotelId}/room-types`),
+      pms.request<Array<ReservationLite>>('GET', `/hotels/${request.params.hotelId}/reservations?from=${from}&to=${to}`)
+    ]);
+    const roomsAvailable = roomTypes.reduce((acc, rt) => acc + Number(rt.total_rooms) * nights.length, 0);
+    let roomRevenueCents = 0;
+    for (const res of reservations) {
+      if (!BLOCKING.has(res.status)) continue;
+      const stayNights = nightsBetween(res.checkIn, res.checkOut);
+      const overlap = stayNights.filter((n) => n >= from && n < to);
+      for (const night of overlap) roomRevenueCents += Math.round(res.totalCents / stayNights.length);
+    }
+    const revpar = revparCents(roomRevenueCents, roomsAvailable);
+    const alerts: Array<{ type: string; severity: string; message: string; value?: number }> = [];
+    if (revpar !== null && revpar < input.revparBelowCents) {
+      alerts.push({
+        type: 'revpar_below_threshold',
+        severity: 'warning',
+        message: `RevPAR ${(revpar / 100).toFixed(2)} EUR below threshold ${(input.revparBelowCents / 100).toFixed(2)} EUR for ${from}..${to}`,
+        value: revpar
+      });
+    }
+    return { hotelId: request.params.hotelId, from, to, revparCents: revpar, thresholdCents: input.revparBelowCents, alerts };
   });
 }

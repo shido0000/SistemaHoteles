@@ -120,4 +120,55 @@ export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClien
     if (!row) throw NotFoundError(`mobile key for reservation ${request.params.code} not found`);
     return row;
   });
+
+  app.post<{ Body: unknown }>('/ocr/document', async (request) => {
+    const input = z.object({ imageBase64: z.string().min(64) }).parse(request.body);
+    let recognize: ((image: Buffer) => Promise<{ data: { text: string } }>) | null = null;
+    try {
+      const mod = (await import('tesseract.js')) as { recognize: (image: Buffer) => Promise<{ data: { text: string } }> };
+      recognize = mod.recognize;
+    } catch {
+      recognize = null;
+    }
+    if (!recognize) {
+      return {
+        available: false,
+        message: 'OCR engine not available; enter traveller data manually',
+        fields: null
+      };
+    }
+    const buffer = Buffer.from(input.imageBase64, 'base64');
+    const result = await recognize(buffer);
+    const fields = parseMrz(result.data.text);
+    return { available: true, rawTextPreview: result.data.text.slice(0, 500), fields };
+  });
+}
+
+export function parseMrz(text: string): Record<string, string | null> | null {
+  const lines = text
+    .split(/\r?\n/)
+    .map((l) => l.replace(/\s+/g, '').toUpperCase())
+    .filter((l) => l.length >= 20 && /^[A-Z0-9<]+$/.test(l));
+  if (lines.length < 2) return null;
+  const l1 = lines[0];
+  const l2 = lines[1];
+  if (!l1.startsWith('P<')) return null;
+  const names = l1.slice(5).split('<<').filter(Boolean);
+  const clean = (v: string) => v.replace(/</g, ' ').trim();
+  return {
+    docType: 'pasaporte',
+    firstName: clean(names[1] ?? ''),
+    lastName: clean(names[0] ?? ''),
+    docNumber: clean(l2.slice(0, 9).replace(/</g, '')),
+    nationality: l2.slice(10, 13).replace(/</g, '') || null,
+    birthdate: mrzDate(l2.slice(13, 19)),
+    expiry: mrzDate(l2.slice(21, 27))
+  };
+}
+
+function mrzDate(value: string): string | null {
+  if (!/^\d{6}$/.test(value)) return null;
+  const yy = Number(value.slice(0, 2));
+  const year = yy > 50 ? 1900 + yy : 2000 + yy;
+  return `${year}-${value.slice(2, 4)}-${value.slice(4, 6)}`;
 }

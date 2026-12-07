@@ -8,15 +8,16 @@
     "dev": "tsc -p tsconfig.json && node dist/server.js"
   },
   "dependencies": {
-    "@sistema/shared": "*",
     "@sistema/service-kit": "*",
+    "@sistema/shared": "*",
     "fastify": "^4.28.1",
     "pg": "^8.13.1",
+    "tesseract.js": "^7.0.0",
     "zod": "^3.23.8"
   },
   "devDependencies": {
-    "typescript": "^5.6.3",
     "@types/node": "^22.9.0",
-    "@types/pg": "^8.11.10"
+    "@types/pg": "^8.11.10",
+    "typescript": "^5.6.3"
   }
 }

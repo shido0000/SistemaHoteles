@@ -1,0 +1,6 @@
+{
+  "name": "@sistema/widget",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Widget de reserva embebible para la web del hotel"
+}

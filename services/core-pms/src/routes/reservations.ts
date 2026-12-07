@@ -85,6 +85,8 @@ async function requireReservation(db: Db, code: string): Promise<QueryRow> {
 async function assertAvailability(db: Db, hotelId: string, roomTypeId: string, checkIn: string, checkOut: string): Promise<void> {
   const roomType = await db.queryOne('SELECT * FROM room_types WHERE id = $1 AND hotel_id = $2', [roomTypeId, hotelId]);
   if (!roomType) throw NotFoundError(`room type ${roomTypeId} not found`);
+  const hotel = await db.queryOne('SELECT overbooking_pct FROM hotels WHERE id = $1', [hotelId]);
+  const buffer = Math.floor(((roomType.total_rooms as number) * Number(hotel?.overbooking_pct ?? 0)) / 100);
   const nights = nightsBetween(checkIn, checkOut);
   const overlapping = await db.query(
     `SELECT check_in::text AS "checkIn", check_out::text AS "checkOut", status
@@ -94,7 +96,7 @@ async function assertAvailability(db: Db, hotelId: string, roomTypeId: string, c
        AND check_in < $4::date AND check_out > $3::date`,
     [hotelId, roomTypeId, checkIn, checkOut]
   );
-  if (!hasAvailability(nights, roomType.total_rooms as number, cast(overlapping))) {
+  if (!hasAvailability(nights, (roomType.total_rooms as number) + buffer, cast(overlapping))) {
     throw ConflictError(`no availability for room type ${String(roomType.code)} between ${checkIn} and ${checkOut}`);
   }
 }
@@ -120,6 +122,13 @@ export async function registerReservationRoutes(app: FastifyInstance, db: Db): P
       ? await db.queryOne('SELECT * FROM rate_plans WHERE id = $1 AND room_type_id = $2', [input.ratePlanId, input.roomTypeId])
       : await db.queryOne('SELECT * FROM rate_plans WHERE room_type_id = $1 ORDER BY base_price_cents ASC LIMIT 1', [input.roomTypeId]);
     if (!ratePlan) throw NotFoundError(`no rate plan found for room type ${input.roomTypeId}`);
+    const nightsRequested = nightsBetween(input.checkIn, input.checkOut).length;
+    if (nightsRequested < Number(ratePlan.min_stay ?? 1)) {
+      throw ValidationError(`rate plan ${String(ratePlan.code)} requires a minimum stay of ${String(ratePlan.min_stay)} nights`);
+    }
+    if (ratePlan.closed_to_arrival) {
+      throw ValidationError(`rate plan ${String(ratePlan.code)} is closed to arrival`);
+    }
 
     await assertAvailability(db, request.params.hotelId, input.roomTypeId, input.checkIn, input.checkOut);
     const quote = quoteStay(ratePlan.base_price_cents as number, input.checkIn, input.checkOut, 'EUR');
@@ -234,6 +243,57 @@ export async function registerReservationRoutes(app: FastifyInstance, db: Db): P
       roomId: reservation.room_id
     });
     return serializeReservation(row as QueryRow);
+  });
+
+  app.post<{ Params: { code: string } }>('/reservations/:code/no-show', async (request) => {
+    const reservation = await requireReservation(db, request.params.code);
+    if (reservation.status !== 'confirmed') {
+      throw ConflictError(`reservation ${request.params.code} is ${String(reservation.status)}, not confirmed`);
+    }
+    const row = await db.queryOne("UPDATE reservations SET status = 'no_show' WHERE id = $1 RETURNING *", [reservation.id]);
+    await recordEvent(db, 'reservation.no_show', reservationEventData(row as QueryRow));
+    return serializeReservation(row as QueryRow);
+  });
+
+  app.get<{ Params: { hotelId: string } }>('/hotels/:hotelId/no-show-stats', async (request) => {
+    const row = await db.queryOne<{ total: string; no_shows: string; cancelled: string }>(
+      `SELECT COUNT(*) AS total,
+              COUNT(*) FILTER (WHERE status = 'no_show') AS no_shows,
+              COUNT(*) FILTER (WHERE status = 'cancelled') AS cancelled
+       FROM reservations WHERE hotel_id = $1`,
+      [request.params.hotelId]
+    );
+    const total = Number(row?.total ?? 0);
+    const noShows = Number(row?.no_shows ?? 0);
+    return {
+      hotelId: request.params.hotelId,
+      totalReservations: total,
+      noShows,
+      cancelled: Number(row?.cancelled ?? 0),
+      noShowPct: total === 0 ? 0 : Math.round((noShows / total) * 10000) / 100
+    };
+  });
+
+  app.patch<{ Params: { hotelId: string }; Body: unknown }>('/hotels/:hotelId/policy', async (request) => {
+    const input = z.object({ overbookingPct: z.coerce.number().int().min(0).max(100) }).parse(request.body);
+    const row = await db.queryOne('UPDATE hotels SET overbooking_pct = $1 WHERE id = $2 RETURNING id, name, overbooking_pct', [
+      input.overbookingPct, request.params.hotelId
+    ]);
+    if (!row) throw NotFoundError(`hotel ${request.params.hotelId} not found`);
+    return { id: row.id, name: row.name, overbookingPct: row.overbooking_pct };
+  });
+
+  app.patch<{ Params: { ratePlanId: string }; Body: unknown }>('/rate-plans/:ratePlanId/restrictions', async (request) => {
+    const input = z
+      .object({ minStay: z.coerce.number().int().min(1).max(30).optional(), closedToArrival: z.boolean().optional() })
+      .parse(request.body);
+    const plan = await db.queryOne('SELECT * FROM rate_plans WHERE id = $1', [request.params.ratePlanId]);
+    if (!plan) throw NotFoundError(`rate plan ${request.params.ratePlanId} not found`);
+    const row = await db.queryOne(
+      'UPDATE rate_plans SET min_stay = $1, closed_to_arrival = $2 WHERE id = $3 RETURNING *',
+      [input.minStay ?? plan.min_stay, input.closedToArrival ?? plan.closed_to_arrival, request.params.ratePlanId]
+    );
+    return row;
   });
 
   app.post<{ Params: { code: string } }>('/reservations/:code/cancel', async (request) => {

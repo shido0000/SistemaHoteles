@@ -6,3 +6,4 @@ export * from './errors';
 export * from './ieet';
 export * from './kpis';
 export * from './verifactu';
+export * from './forecast';

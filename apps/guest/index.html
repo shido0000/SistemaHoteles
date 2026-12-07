@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Check-in digital — SistemaHoteles</title>
+    <style>
+      body { font-family: system-ui, sans-serif; max-width: 480px; margin: 2rem auto; padding: 0 1rem; color: #1f2937; }
+      form { display: flex; flex-direction: column; gap: 0.5rem; }
+      input, select { padding: 0.5rem; }
+      .ok { color: #15803d; font-weight: 600; }
+      .error { color: #b91c1c; }
+      .key { background: #eff6ff; border: 1px solid #3b82f6; border-radius: 8px; padding: 1rem; margin-top: 1rem; text-align: center; font-size: 1.5rem; letter-spacing: 0.3em; }
+      #ocr-status { font-size: 0.85rem; color: #6b7280; }
+    </style>
+  </head>
+  <body>
+    <h1>Check-in digital</h1>
+    <div id="app">
+      <p>Cargando…</p>
+    </div>
+    <script>
+      var API = localStorage.getItem('sh_api') || 'http://localhost:3017/v1';
+      var token = new URLSearchParams(location.search).get('token');
+
+      function el(tag, attrs, text) {
+        var e = document.createElement(tag);
+        Object.keys(attrs || {}).forEach(function (k) { e.setAttribute(k, attrs[k]); });
+        if (text) e.textContent = text;
+        return e;
+      }
+
+      function renderError(msg) {
+        var app = document.getElementById('app');
+        app.innerHTML = '';
+        app.appendChild(el('p', { class: 'error' }, msg));
+      }
+
+      function renderForm(checkin) {
+        var app = document.getElementById('app');
+        app.innerHTML = '';
+        app.appendChild(el('p', {}, 'Introduce los datos del viajero. Puedes escanear tu DNI/pasaporte o rellenarlos a mano.'));
+
+        var file = el('input', { type: 'file', accept: 'image/*' });
+        var ocrStatus = el('p', { id: 'ocr-status' });
+        var docType = el('select');
+        ['dni', 'pasaporte', 'nie', 'otro'].forEach(function (t) {
+          var o = el('option', { value: t }, t.toUpperCase());
+          docType.appendChild(o);
+        });
+        var docNumber = el('input', { placeholder: 'Número de documento' });
+        var firstName = el('input', { placeholder: 'Nombre' });
+        var lastName = el('input', { placeholder: 'Apellidos' });
+        var nationality = el('input', { placeholder: 'Nacionalidad (ES, FR, DE…)', maxlength: '2' });
+        var birthdate = el('input', { type: 'date' });
+
+        file.addEventListener('change', function () {
+          var f = file.files && file.files[0];
+          if (!f) return;
+          ocrStatus.textContent = 'Procesando imagen con OCR…';
+          var reader = new FileReader();
+          reader.onload = function () {
+            fetch(API + '/checkin/ocr/document', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ imageBase64: String(reader.result).split(',')[1] })
+            })
+              .then(function (r) { return r.json(); })
+              .then(function (res) {
+                if (res.available && res.fields) {
+                  docNumber.value = res.fields.docNumber || '';
+                  firstName.value = res.fields.firstName || '';
+                  lastName.value = res.fields.lastName || '';
+                  nationality.value = res.fields.nationality || '';
+                  birthdate.value = res.fields.birthdate || '';
+                  ocrStatus.textContent = 'Datos extraídos, revísalos y corrige si hace falta.';
+                } else {
+                  ocrStatus.textContent = 'OCR no disponible o documento no reconocido; introduce los datos a mano.';
+                }
+              })
+              .catch(function () {
+                ocrStatus.textContent = 'OCR no disponible; introduce los datos a mano.';
+              });
+          };
+          reader.readAsDataURL(f);
+        });
+
+        var button = el('button', { type: 'submit' }, 'Completar check-in');
+        var form = el('form');
+        [file, ocrStatus, docType, docNumber, firstName, lastName, nationality, birthdate, button].forEach(function (n) {
+          form.appendChild(n);
+        });
+        form.addEventListener('submit', function (e) {
+          e.preventDefault();
+          fetch(API + '/checkin/checkins/' + token + '/complete', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              docType: docType.value,
+              docNumber: docNumber.value,
+              firstName: firstName.value,
+              lastName: lastName.value,
+              nationality: nationality.value.toUpperCase(),
+              birthdate: birthdate.value
+            })
+          })
+            .then(function (r) {
+              if (!r.ok) return r.json().then(function (b) { throw new Error(b.message || 'Error'); });
+              return r.json();
+            })
+            .then(function () {
+              return fetch(API + '/checkin/reservations/' + checkin.reservation_code + '/mobile-key', { method: 'POST' })
+                .then(function (r) { return r.ok ? r.json() : null; })
+                .catch(function () { return null; });
+            })
+            .then(function (key) {
+              app.innerHTML = '';
+              app.appendChild(el('p', { class: 'ok' }, '✅ Check-in completado'));
+              if (key && key.pin) {
+                app.appendChild(el('p', {}, 'Tu llave móvil (PIN):'));
+                app.appendChild(el('div', { class: 'key' }, key.pin));
+              } else {
+                app.appendChild(el('p', {}, 'Recoge tu llave en recepción.'));
+              }
+            })
+            .catch(function (err) { renderError(err.message); });
+        });
+        app.appendChild(form);
+      }
+
+      if (!token) {
+        renderError('Falta el token de check-in en la URL (?token=…)');
+      } else {
+        fetch(API + '/checkin/checkins/' + token)
+          .then(function (r) {
+            if (!r.ok) throw new Error('Enlace de check-in no válido');
+            return r.json();
+          })
+          .then(function (checkin) {
+            if (checkin.status === 'completed') {
+              document.getElementById('app').innerHTML = '';
+              document.getElementById('app').appendChild(el('p', { class: 'ok' }, 'Este check-in ya está completado.'));
+            } else {
+              renderForm(checkin);
+            }
+          })
+          .catch(function (err) { renderError(err.message); });
+      }
+    </script>
+  </body>
+</html>

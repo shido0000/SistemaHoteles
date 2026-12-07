@@ -263,5 +263,47 @@ services:
     depends_on:
       - core-pms
 
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile.service
+      args:
+        SERVICE_NAME: gateway
+    environment:
+      DATABASE_URL: postgres://sistema:sistema@postgres:5432/sistema_hoteles
+      PMS_BASE_URL: http://core-pms:3001
+      JWT_SECRET: ${JWT_SECRET:-change-me}
+      PORT: "3017"
+    ports:
+      - "3017:3017"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  dw:
+    build:
+      context: .
+      dockerfile: Dockerfile.service
+      args:
+        SERVICE_NAME: dw
+    environment:
+      DATABASE_URL: postgres://sistema:sistema@postgres:5432/sistema_hoteles
+      PORT: "3018"
+    ports:
+      - "3018:3018"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
 volumes:
   pgdata:

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import { nightsBetween } from '@sistema/shared';
+import { nightsBetween, forecastOccupancy, blendedOccupancyPct, type OccupancyPoint } from '@sistema/shared';
 import { cast, Db, PmsClient, NotFoundError, ValidationError } from '@sistema/service-kit';
 
 const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'expected YYYY-MM-DD');
@@ -32,6 +32,8 @@ export interface Recommendation {
   basePriceCents: number;
   suggestedPriceCents: number;
   occupancyPct: number;
+  currentOccupancyPct: number;
+  forecastOccupancyPct: number | null;
   compsetIndex: number | null;
 }
 
@@ -69,6 +71,26 @@ export async function computeCompsetIndex(
   };
 }
 
+export async function computeHistoricalOccupancy(pms: PmsClient, hotelId: string, from: string, to: string): Promise<OccupancyPoint[]> {
+  const availability = (await pms.request<Record<string, unknown>>(
+    'GET',
+    `/hotels/${hotelId}/availability?from=${from}&to=${to}`
+  )) as { roomTypes?: Array<{ totalRooms: number; nights: Array<{ date: string; available: number; total: number }> }> };
+  const roomTypes = availability.roomTypes ?? [];
+  const byDate = new Map<string, { occupied: number; total: number }>();
+  for (const rt of roomTypes) {
+    for (const night of rt.nights) {
+      const entry = byDate.get(night.date) ?? { occupied: 0, total: 0 };
+      entry.occupied += night.total - night.available;
+      entry.total += night.total;
+      byDate.set(night.date, entry);
+    }
+  }
+  return Array.from(byDate.entries())
+    .map(([date, v]) => ({ date, occupiedPct: v.total === 0 ? 0 : Math.round((v.occupied / v.total) * 10000) / 100 }))
+    .sort((a, b) => a.date.localeCompare(b.date));
+}
+
 export async function computeRecommendations(
   db: Db,
   pms: PmsClient,
@@ -80,9 +102,23 @@ export async function computeRecommendations(
   const availability = (await pms.request<Record<string, unknown>>(
     'GET',
     `/hotels/${hotelId}/availability?from=${checkIn}&to=${checkOut}`
-  )) as { roomTypes?: Array<{ id: string; code: string; totalRooms: number; nights: Array<{ available: number; total: number }> }> };
+  )) as { roomTypes?: Array<{ id: string; code: string; totalRooms: number; nights: Array<{ date: string; available: number; total: number }> }> };
   const plans = (await pms.request<Array<Record<string, unknown>>>('GET', `/hotels/${hotelId}/rate-plans`)) ?? [];
   const indexRes = await computeCompsetIndex(db, pms, hotelId, checkIn, checkOut);
+
+  const historyFrom = new Date(`${checkIn}T00:00:00Z`);
+  historyFrom.setUTCDate(historyFrom.getUTCDate() - 56);
+  const historyTo = new Date(`${checkIn}T00:00:00Z`);
+  const history = await computeHistoricalOccupancy(
+    pms,
+    hotelId,
+    historyFrom.toISOString().slice(0, 10),
+    historyTo.toISOString().slice(0, 10)
+  ).catch(() => [] as OccupancyPoint[]);
+  const forecast = history.length >= 7 ? forecastOccupancy(history, nights) : [];
+  const forecastMean = forecast.length
+    ? Math.round(forecast.reduce((a, p) => a + p.occupiedPct, 0) / forecast.length * 100) / 100
+    : null;
 
   const roomTypes = availability.roomTypes ?? [];
   return plans
@@ -90,7 +126,8 @@ export async function computeRecommendations(
       const rt = roomTypes.find((r) => r.id === plan.room_type_id);
       if (!rt || rt.totalRooms === 0) return null;
       const avgOccupancy = rt.nights.reduce((acc, n) => acc + (n.total - n.available) / n.total, 0) / nights.length;
-      const occupancyPct = Math.round(avgOccupancy * 10000) / 100;
+      const currentPct = Math.round(avgOccupancy * 10000) / 100;
+      const occupancyPct = forecastMean === null ? currentPct : blendedOccupancyPct(currentPct, forecastMean);
       const basePriceCents = Number(plan.base_price_cents);
       const suggested = suggestedPriceCents(basePriceCents, occupancyPct, indexRes.marketIndex);
       return {
@@ -100,6 +137,8 @@ export async function computeRecommendations(
         basePriceCents,
         suggestedPriceCents: suggested,
         occupancyPct,
+        currentOccupancyPct: currentPct,
+        forecastOccupancyPct: forecastMean,
         compsetIndex: indexRes.marketIndex
       };
     })
@@ -207,6 +246,35 @@ export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClien
 
   app.get<{ Params: { hotelId: string } }>('/crs/:hotelId/blocks', async (request) => {
     return cast(await db.query('SELECT * FROM blocks WHERE hotel_id = $1 ORDER BY check_in', [request.params.hotelId]));
+  });
+
+  app.post<{ Params: { hotelId: string }; Body: unknown }>('/rms/:hotelId/forecast', async (request) => {
+    const input = z.object({ from: isoDate, to: isoDate }).parse(request.body);
+    if (input.to <= input.from) throw ValidationError('to must be after from');
+    const historyFrom = new Date(`${input.from}T00:00:00Z`);
+    historyFrom.setUTCDate(historyFrom.getUTCDate() - 56);
+    const history = await computeHistoricalOccupancy(pms, request.params.hotelId, historyFrom.toISOString().slice(0, 10), input.from);
+    const dates = nightsBetween(input.from, input.to);
+    return {
+      hotelId: request.params.hotelId,
+      historyDays: history.length,
+      forecast: forecastOccupancy(history, dates)
+    };
+  });
+
+  app.post<{ Params: { hotelId: string } }>('/rms/:hotelId/overbooking-policy', async (request) => {
+    const stats = (await pms.request<Record<string, unknown>>('GET', `/hotels/${request.params.hotelId}/no-show-stats`)) as {
+      noShowPct?: number;
+      totalReservations?: number;
+    };
+    if (!stats.totalReservations || stats.totalReservations < 10) {
+      throw ValidationError('at least 10 reservations of history are required to set an overbooking policy');
+    }
+    const overbookingPct = Math.min(20, Math.max(0, Math.round(stats.noShowPct ?? 0)));
+    const updated = (await pms.request<Record<string, unknown>>('PATCH', `/hotels/${request.params.hotelId}/policy`, {
+      overbookingPct
+    })) as { overbookingPct?: number };
+    return { hotelId: request.params.hotelId, noShowPct: stats.noShowPct, overbookingPct: updated.overbookingPct };
   });
 
   app.post<{ Params: { id: string }; Body: unknown }>('/crs/blocks/:id/pickup', async (request) => {

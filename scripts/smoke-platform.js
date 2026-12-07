@@ -1,0 +1,148 @@
+const PMS = 'http://localhost:3001';
+const GATEWAY = 'http://localhost:3017';
+const DW = 'http://localhost:3018';
+const HUB = 'http://localhost:3015';
+const BI = 'http://localhost:3014';
+const CRM = 'http://localhost:3009';
+
+async function resetUsers() {
+  const databaseUrl = process.env.DATABASE_URL;
+  if (!databaseUrl) return;
+  const { Client } = require('pg');
+  const client = new Client({ connectionString: databaseUrl });
+  await client.connect();
+  await client.query('DELETE FROM rgpd_access_log');
+  await client.query('DELETE FROM users');
+  await client.end();
+}
+
+async function api(base, method, path, body, headers = {}) {
+  const res = await fetch(`${base}${path}`, {
+    method,
+    headers: { 'content-type': 'application/json', ...headers },
+    body: body === undefined ? undefined : JSON.stringify(body)
+  });
+  const json = await res.json().catch(() => null);
+  return { status: res.status, json };
+}
+
+function assertEq(actual, expected, label) {
+  if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+    console.error(`FAIL ${label}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
+    process.exit(1);
+  }
+  console.log(`ok - ${label}`);
+}
+
+async function main() {
+  await resetUsers();
+
+  // Gateway: bootstrap + login + roles
+  const health = await api(GATEWAY, 'GET', '/healthz');
+  assertEq(health.status, 200, 'gateway healthz');
+
+  const unique = Date.now();
+  const bootstrap = await api(GATEWAY, 'POST', '/auth/users', {
+    email: `admin-${unique}@example.com`,
+    password: 'supersecret1',
+    role: 'direccion'
+  });
+  assertEq(bootstrap.status, 201, 'bootstrap direccion user');
+
+  const login = await api(GATEWAY, 'POST', '/auth/login', {
+    email: `admin-${unique}@example.com`,
+    password: 'supersecret1'
+  });
+  assertEq(login.status, 200, 'gateway login');
+  const token = login.json.token;
+  const auth = { authorization: `Bearer ${token}` };
+
+  const recepcion = await api(GATEWAY, 'POST', '/auth/users', {
+    email: `rec-${unique}@example.com`,
+    password: 'supersecret1',
+    role: 'recepcion'
+  }, auth);
+  assertEq(recepcion.status, 201, 'direccion creates recepcion user');
+  const recLogin = await api(GATEWAY, 'POST', '/auth/login', {
+    email: `rec-${unique}@example.com`,
+    password: 'supersecret1'
+  });
+  const recToken = recLogin.json.token;
+
+  const deniedLog = await api(GATEWAY, 'GET', '/rgpd/access-log', undefined, { authorization: `Bearer ${recToken}` });
+  assertEq(deniedLog.status, 401, 'recepcion blocked from rgpd access log');
+
+  // PMS through gateway proxy: create hotel and reservation data
+  const hotel = await api(GATEWAY, 'POST', '/v1/core-pms/hotels', { name: `Hotel Gateway ${unique}`, currency: 'EUR' }, auth);
+  assertEq(hotel.status, 201, 'create hotel via gateway proxy');
+  const hotelId = hotel.json.id;
+
+  const rt = await api(GATEWAY, 'POST', `/v1/core-pms/hotels/${hotelId}/room-types`, { code: 'STD', name: 'Doble', maxOccupancy: 2, totalRooms: 1 }, auth);
+  const roomTypeId = rt.json.id;
+  const rp = await api(GATEWAY, 'POST', `/v1/core-pms/hotels/${hotelId}/rate-plans`, { roomTypeId, code: 'BAR', name: 'BAR', basePriceCents: 12000 }, auth);
+  const ratePlanId = rp.json.id;
+  const guest = await api(GATEWAY, 'POST', `/v1/core-pms/hotels/${hotelId}/guests`, { email: 'g@example.com', firstName: 'Gus', lastName: 'Tavo' }, auth);
+  const guestId = guest.json.id;
+
+  // Forecast + overbooking in revenue
+  const forecast = await api(GATEWAY, 'POST', `/v1/revenue/rms/${hotelId}/forecast`, { from: '2027-03-01', to: '2027-03-08' }, auth);
+  assertEq(forecast.status, 200, 'revenue forecast');
+  assertEq(Array.isArray(forecast.json.forecast), true, 'forecast returns series');
+
+  const policyFail = await api(GATEWAY, 'POST', `/v1/revenue/rms/${hotelId}/overbooking-policy`, {}, auth);
+  assertEq(policyFail.status, 400, 'overbooking policy requires >= 10 reservations');
+
+  // Restrictions
+  const restrictions = await api(GATEWAY, 'PATCH', `/v1/core-pms/rate-plans/${ratePlanId}/restrictions`, { minStay: 2, closedToArrival: false }, auth);
+  assertEq(restrictions.status, 200, 'set rate plan restrictions');
+
+  const reservation = await api(GATEWAY, 'POST', `/v1/core-pms/hotels/${hotelId}/reservations`, {
+    guestId, roomTypeId, ratePlanId, checkIn: '2027-03-10', checkOut: '2027-03-12', adults: 2
+  }, auth);
+  assertEq(reservation.status, 201, 'reservation respects minStay=2');
+
+  const tooShort = await api(GATEWAY, 'POST', `/v1/core-pms/hotels/${hotelId}/reservations`, {
+    guestId, roomTypeId, ratePlanId, checkIn: '2027-04-10', checkOut: '2027-04-11', adults: 2
+  }, auth);
+  assertEq(tooShort.status, 400, 'minStay enforced');
+
+  // Hub backoff
+  const webhook = await api(HUB, 'POST', '/subscriptions', { url: 'http://127.0.0.1:9/nowhere', eventType: 'reservation.created' });
+  assertEq(webhook.status, 201, 'hub subscription created');
+  const run1 = await api(HUB, 'POST', '/deliveries/run', {});
+  assertEq(run1.status, 200, 'hub deliveries run');
+  const log = await api(HUB, 'GET', '/delivery-log');
+  const lastDelivery = log.json[0];
+  assertEq(lastDelivery.status, 'failed', 'delivery failed and scheduled');
+  assertEq(lastDelivery.attempts, 1, 'delivery attempts counted');
+
+  // BI alerts
+  const alerts = await api(BI, 'GET', `/hotels/${hotelId}/alerts?revparBelowCents=999999&from=2027-03-10&to=2027-03-12`);
+  assertEq(alerts.status, 200, 'bi alerts');
+  assertEq(alerts.json.alerts.length >= 1, true, 'revpar alert fires below threshold');
+
+  // CRM RGPD
+  const consents = await api(CRM, 'POST', `/profiles/${crypto.randomUUID()}/consents`, { consentType: 'marketing', granted: true });
+  assertEq(consents.status, 404, 'consent for unknown profile 404s');
+
+  // DW ETL + dashboards
+  const etl = await api(DW, 'POST', '/etl/run', {});
+  assertEq(etl.status, 200, 'dw etl run');
+  const reservationsDash = await api(DW, 'GET', `/dashboards/reservations?hotelId=${hotelId}`);
+  assertEq(reservationsDash.status, 200, 'dw reservations dashboard');
+  assertEq(reservationsDash.json.totals.reservations, 1, 'dw sees the new reservation');
+
+  const esg = await api(DW, 'GET', `/dashboards/esg?hotelId=${hotelId}`);
+  assertEq(esg.status, 404, 'dw esg without sensor data 404s');
+
+  // Checkin OCR validation (payload check; engine availability is env-dependent)
+  const ocrBad = await api(GATEWAY, 'POST', '/v1/checkin/ocr/document', { imageBase64: 'short' }, auth);
+  assertEq(ocrBad.status, 400, 'ocr rejects too-short payloads');
+
+  console.log('SMOKE PLATFORM OK');
+}
+
+main().catch((err) => {
+  console.error('FAIL', err);
+  process.exit(1);
+});

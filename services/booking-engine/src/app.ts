@@ -1,6 +1,7 @@
 import Fastify, { type FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { quoteStay } from '@sistema/shared';
+import { cachedJson, MemoryCache, type Cache } from '@sistema/service-kit';
 import { PmsClient } from './pmsClient';
 
 const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'expected YYYY-MM-DD');
@@ -44,21 +45,31 @@ interface RoomTypeAvailability {
   nights: Array<{ date: string; available: number }>;
 }
 
-export function buildApp(pms: PmsClient): FastifyInstance {
+export function buildApp(pms: PmsClient, cache: Cache = new MemoryCache()): FastifyInstance {
   const app = Fastify({ logger: false });
 
   app.get('/healthz', async () => ({ status: 'ok', service: 'booking-engine' }));
 
   app.get<{ Querystring: unknown }>('/quote', async (request, reply) => {
     const query = quoteQuery.parse(request.query);
-    const hotel = (await pms.hotel(query.hotelId)) as { currency?: string };
-    const [availability, ratePlans] = await Promise.all([
-      pms.availability(query.hotelId, query.from, query.to),
-      pms.ratePlans(query.hotelId)
-    ]);
+    const payload = await cachedJson(
+      cache,
+      `quote:${query.hotelId}:${query.from}:${query.to}:${query.roomTypeId ?? '*'}`,
+      30,
+      async () => {
+        const hotel = (await pms.hotel(query.hotelId)) as { currency?: string };
+        const [availability, ratePlans] = await Promise.all([
+          pms.availability(query.hotelId, query.from, query.to),
+          pms.ratePlans(query.hotelId)
+        ]);
+        return { hotel, availability, ratePlans };
+      }
+    );
+    const hotel = payload.hotel as { currency?: string };
+    const roomTypesRaw = (payload.availability as { roomTypes?: unknown[] }).roomTypes ?? [];
 
-    const roomTypes = (availability.roomTypes ?? []) as unknown as RoomTypeAvailability[];
-    const plans = (ratePlans ?? []) as unknown as RatePlanRow[];
+    const roomTypes = roomTypesRaw as unknown as RoomTypeAvailability[];
+    const plans = (payload.ratePlans ?? []) as unknown as RatePlanRow[];
 
     const quotes = roomTypes
       .filter((rt) => !query.roomTypeId || rt.id === query.roomTypeId)

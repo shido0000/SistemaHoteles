@@ -13,10 +13,10 @@ export class PmsClient {
     if (options.apiKey) this.headers['x-api-key'] = options.apiKey;
   }
 
-  async request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  async request<T>(method: string, path: string, body?: unknown, extraHeaders: Record<string, string> = {}): Promise<T> {
     const response = await fetch(`${this.baseUrl}${path}`, {
       method,
-      headers: this.headers,
+      headers: { ...this.headers, ...extraHeaders },
       body: body === undefined ? undefined : JSON.stringify(body)
     });
     const payload = (await response.json().catch(() => null)) as { message?: string } | null;

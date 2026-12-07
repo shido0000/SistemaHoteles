@@ -1,7 +1,54 @@
 import { randomUUID, randomBytes } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import { cast, Db, OutboxPoller, type OutboxEventPayload } from '@sistema/service-kit';
+import { backoffSeconds, cast, Db, OutboxPoller, type OutboxEventPayload } from '@sistema/service-kit';
+
+export const MAX_DELIVERY_ATTEMPTS = 5;
+
+interface DeliveryRow {
+  id: string;
+  subscription_id: string;
+  event_id: string | number;
+  event_type: string;
+  attempts: number;
+  payload?: unknown;
+  occurred_at?: string;
+}
+
+export async function attemptDelivery(db: Db, delivery: DeliveryRow): Promise<'delivered' | 'error' | 'failed'> {
+  const sub = await db.queryOne<{ url: string }>('SELECT url FROM webhook_subscriptions WHERE id = $1', [
+    delivery.subscription_id
+  ]);
+  if (!sub) return 'failed';
+  let status: 'delivered' | 'error' | 'failed' = 'failed';
+  let responseCode: number | null = null;
+  try {
+    const res = await fetch(sub.url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        type: delivery.event_type,
+        payload: delivery.payload ?? null,
+        occurredAt: delivery.occurred_at ?? null
+      }),
+      signal: AbortSignal.timeout(5000)
+    });
+    responseCode = res.status;
+    status = res.ok ? 'delivered' : 'error';
+  } catch {
+    status = 'failed';
+  }
+  const attempts = delivery.attempts + 1;
+  const nextRetryAt =
+    status !== 'delivered' && attempts < MAX_DELIVERY_ATTEMPTS
+      ? new Date(Date.now() + backoffSeconds(attempts) * 1000).toISOString()
+      : null;
+  await db.query(
+    'UPDATE delivery_log SET status = $1, response_code = $2, attempts = $3, next_retry_at = $4 WHERE id = $5',
+    [status, responseCode, attempts, nextRetryAt, delivery.id]
+  );
+  return status;
+}
 
 export async function registerRoutes(app: FastifyInstance, db: Db, poller: OutboxPoller): Promise<void> {
   app.post<{ Body: unknown }>('/api-keys', async (request, reply) => {
@@ -43,7 +90,22 @@ export async function registerRoutes(app: FastifyInstance, db: Db, poller: Outbo
 
   app.post<{ Body: unknown }>('/deliveries/run', async (request) => {
     const processed = await poller.poll();
-    return { processed };
+    const retries = await db.query(
+      `SELECT d.* FROM delivery_log d
+       JOIN webhook_subscriptions s ON s.id = d.subscription_id
+       WHERE s.active AND d.status IN ('failed', 'error')
+         AND d.attempts < $1
+         AND (d.next_retry_at IS NULL OR d.next_retry_at <= now())
+       ORDER BY d.created_at
+       LIMIT 50`,
+      [MAX_DELIVERY_ATTEMPTS]
+    );
+    const results: Array<{ id: string; status: string }> = [];
+    for (const delivery of cast<DeliveryRow>(retries)) {
+      const status = await attemptDelivery(db, delivery);
+      results.push({ id: delivery.id, status });
+    }
+    return { processed, retried: results.length, results };
   });
 
   poller.start();
@@ -57,23 +119,20 @@ export function createHubEventHandlers(db: Db): Record<string, (event: OutboxEve
         [event.type]
       );
       for (const sub of cast<{ id: string; url: string }>(subscriptions)) {
-        let status = 'failed';
-        let responseCode: number | null = null;
-        try {
-          const res = await fetch(sub.url, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ type: event.type, payload: event.payload, occurredAt: event.occurred_at }),
-            signal: AbortSignal.timeout(5000)
-          });
-          responseCode = res.status;
-          status = res.ok ? 'delivered' : 'error';
-        } catch {
-          status = 'failed';
-        }
-        await db.query('INSERT INTO delivery_log (id, subscription_id, event_id, event_type, status, response_code) VALUES ($1, $2, $3, $4, $5, $6)', [
-          randomUUID(), sub.id, event.id, event.type, status, responseCode
-        ]);
+        const deliveryId = randomUUID();
+        await db.query(
+          'INSERT INTO delivery_log (id, subscription_id, event_id, event_type, status, attempts, payload, occurred_at) VALUES ($1, $2, $3, $4, $5, 0, $6, $7)',
+          [deliveryId, sub.id, event.id, event.type, 'pending', JSON.stringify(event.payload ?? null), event.occurred_at ?? null]
+        );
+        await attemptDelivery(db, {
+          id: deliveryId,
+          subscription_id: sub.id,
+          event_id: event.id,
+          event_type: event.type,
+          attempts: 0,
+          payload: event.payload,
+          occurred_at: event.occurred_at
+        });
       }
     }
   };

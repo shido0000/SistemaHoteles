@@ -41,8 +41,16 @@ los PMS internacionales.
 | `bi` | 3014 | KPIs por noche y canal (ocupación, ADR, RevPAR), export INE CSV |
 | `hub` | 3015 | API keys, suscripciones `eventType`/`*`, delivery log con estado y POST saliente |
 | `infra` | 3016 | Sensor readings + reporte energético/ESG, vouchers Wi-Fi, lock events |
+| `gateway` | 3017 | API Gateway: login JWT (scrypt), usuarios/roles, proxy reverso a los 17 servicios, auditoría RGPD |
+| `dw` | 3018 | Data warehouse: hechos de reservas/cargos/sensores, ETL on-demand, dashboards reservas + ESG |
 | `packages/shared` | — | Tipos, eventos, pricing, disponibilidad, IEET, KPIs, Verifactu/USALI |
-| `packages/service-kit` | — | Db + migraciones por servicio, runService, PmsClient, OutboxPoller |
+| `packages/service-kit` | — | Db + migraciones automáticas al arrancar, runService (Swagger `/docs`, métricas `/metrics`, logs pino, `x-request-id`), PmsClient, OutboxPoller, JWT, caché (memoria/Redis), backoff |
+
+## Aplicaciones (`apps/`)
+
+- `apps/admin` — panel React+Vite (dashboard KPIs/alertas, recepción, housekeeping, P&L) con login JWT contra el gateway.
+- `apps/widget` — widget de reserva embebible multi-propiedad para la web del hotel.
+- `apps/guest` — check-in digital por token con OCR opcional y mobile key/PIN.
 
 ## Contratos clave
 
@@ -95,6 +103,49 @@ los PMS internacionales.
   con log de estado; consumidor wildcard del outbox del PMS.
 - Infra: lecturas de sensores (energía, agua, CO2, presencia) con reporte
   energético/ESG agregado; vouchers Wi-Fi con ciclo de vida y eventos de cerraduras.
+
+
+### ✅ Fase 7 — Plataforma, producto e inteligencia
+
+- **API Gateway (gateway, 3017)**: login con usuarios scrypt + JWT HS256, roles
+  recepcion < go < direccion, proxy reverso /v1/{servicio}/* a los 17 servicios,
+  auditoría RGPD de accesos a crm/(profiles|loyalty) (tabla rgpd_access_log,
+  consulta solo para direccion).
+- **Producto y UX**: apps/admin (dashboard KPIs + SVG pickup + alertas RevPAR,
+  recepción con folios, housekeeping, finanzas P&L), apps/widget (reserva
+  embebible multi-propiedad), apps/guest (check-in digital con OCR opcional de
+  DNI/pasaporte vía tesseract.js y parse MRZ, mobile key/PIN).
+- **Observabilidad**: logs estructurados pino, métricas Prometheus (/metrics con
+  prom-client), Swagger/OpenAPI por servicio (/docs), correlación x-request-id
+  (acepta traceparent; stub listo para OTLP/OpenTelemetry futuro).
+- **Rendimiento**: caché de /quote (booking-engine, TTL 30s) y KPIs BI (TTL 60s)
+  con createCache() — memoria por defecto, Redis con REDIS_URL; webhooks del
+  hub con reintentos automáticos y backoff exponencial (next_retry_at, máx. 5
+  intentos) vía /deliveries/run.
+- **Inteligencia**: forecasting de demanda por estacionalidad semanal (medias
+  móviles + factores por día de semana) que alimenta el RMS; restricciones
+  tarifarias (min. estancia, closed-to-arrival) y overbooking calculado sobre
+  historial de no-shows; data warehouse (dw) con hechos de reservas, cargos y
+  sensores + dashboards de reservas por canal/estado y ESG energético.
+- **RGPD activo**: registro de consentimientos por finalidad, exportación de datos
+  del huésped (GET /profiles/:id/export), anonimización automática de perfiles
+  inactivos (POST /admin/anonymize?inactiveYears=N) y borrado ya existente.
+- **Calidad**: tests de integración por servicio (core-pms, crm, gateway) con
+  fastify.inject + Postgres real, contract tests de PmsClient, cobertura con
+  node --test --experimental-test-coverage en CI, migraciones automáticas al
+  arrancar y docker-compose.prod.yml con Caddy TLS + Redis persistente.
+
+## Pendiente — integraciones reales (roadmap)
+
+- Pagos reales: Redsys (imprescindible en España) y/o Stripe/Adyen con tokenización,
+  3-D Secure y conciliación de remesas (hoy el PSP es mock).
+- Verifactu real: envío a AEAT con certificado electrónico, sellado de tiempo y
+  respuesta oficial (hoy solo huella local encadenada).
+- SES.Hospedajes / Ertzaintza-Mossos: envío real del libro de viajeros por
+  web service (hoy se genera el payload).
+- Mensajería real: WhatsApp Business API (Meta Cloud) + Twilio SMS.
+- Distribución: SiteMinder / Booking.com XML, iCal para Airbnb.
+- Cerraduras y BMS: ASSA ABLOY, Salto, Zennio/KNX.
 
 ## Migración al bus de eventos
 

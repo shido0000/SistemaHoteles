@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Demo widget de reserva</title>
+    <style>
+      .shw-root { border: 1px solid #d1d5db; border-radius: 8px; padding: 1rem; max-width: 420px; font-family: system-ui, sans-serif; }
+      .shw-quote { display: flex; gap: 0.75rem; align-items: center; justify-content: space-between; padding: 0.5rem 0; border-bottom: 1px solid #e5e7eb; }
+      .shw-form { display: flex; flex-direction: column; gap: 0.5rem; }
+      .shw-error { color: #b91c1c; }
+      .shw-ok { color: #15803d; font-weight: 600; }
+    </style>
+  </head>
+  <body>
+    <h1>Demo del widget de reserva</h1>
+    <div id="sistema-widget"></div>
+    <script src="widget.js"></script>
+    <script>
+      window.SistemaWidget = { apiBase: 'http://localhost:3017/v1' };
+      window.SistemaWidget.mount('#sistema-widget');
+    </script>
+  </body>
+</html>

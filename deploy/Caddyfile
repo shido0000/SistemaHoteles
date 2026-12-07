@@ -1,0 +1,15 @@
+{
+	email {$ACME_EMAIL}
+}
+
+{$DOMAIN} {
+	encode zstd gzip
+
+	handle /v1/* {
+		reverse_proxy gateway:3017
+	}
+
+	handle {
+		reverse_proxy gateway:3017
+	}
+}
