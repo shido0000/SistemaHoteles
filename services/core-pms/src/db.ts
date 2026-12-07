@@ -49,6 +49,31 @@ export class Db {
     return rows[0] ?? null;
   }
 
+  async transaction<T>(fn: (tx: Pick<Db, 'query' | 'queryOne'>) => Promise<T>): Promise<T> {
+    const client = await this.pool.connect();
+    const tx = {
+      query: async <U extends QueryRow = QueryRow>(text: string, params: unknown[] = []): Promise<U[]> => {
+        const result = await client.query(text, params as never[]);
+        return result.rows as U[];
+      },
+      queryOne: async <U extends QueryRow = QueryRow>(text: string, params: unknown[] = []): Promise<U | null> => {
+        const result = await client.query(text, params as never[]);
+        return (result.rows[0] as U) ?? null;
+      }
+    };
+    try {
+      await client.query('BEGIN');
+      const result = await fn(tx);
+      await client.query('COMMIT');
+      return result;
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
   async close(): Promise<void> {
     await this.pool.end();
   }

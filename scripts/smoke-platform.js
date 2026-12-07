@@ -106,6 +106,44 @@ async function main() {
   }, auth);
   assertEq(tooShort.status, 400, 'minStay enforced');
 
+  // Traspaso de huésped/reserva entre hoteles (con consentimiento RGPD)
+  const charge = await api(GATEWAY, 'POST', `/v1/core-pms/reservations/${reservation.json.code}/charges`, { description: 'Cena', amountCents: 5000 }, auth);
+  assertEq(charge.status, 201, 'charge posted before transfer');
+
+  const sister = await api(GATEWAY, 'POST', '/v1/core-pms/hotels', { name: `Hotel Sister ${unique}`, currency: 'EUR' }, auth);
+  const sisterId = sister.json.id;
+  const sisterRt = await api(GATEWAY, 'POST', `/v1/core-pms/hotels/${sisterId}/room-types`, { code: 'STD', name: 'Doble', maxOccupancy: 2, totalRooms: 1 }, auth);
+  await api(GATEWAY, 'POST', `/v1/core-pms/hotels/${sisterId}/rate-plans`, { roomTypeId: sisterRt.json.id, code: 'BAR', name: 'BAR', basePriceCents: 15000 }, auth);
+
+  const noConsent = await api(GATEWAY, 'POST', `/v1/core-pms/reservations/${reservation.json.code}/transfer`, { targetHotelId: sisterId }, auth);
+  assertEq(noConsent.status, 400, 'transfer requires explicit rgpd consent');
+
+  const transfer = await api(GATEWAY, 'POST', `/v1/core-pms/reservations/${reservation.json.code}/transfer`, {
+    targetHotelId: sisterId,
+    reason: 'guest prefers sister property',
+    rgpdConsent: true,
+    rgpdBasis: 'contract'
+  }, auth);
+  assertEq(transfer.status, 201, 'reservation transferred to sister hotel');
+  assertEq(transfer.json.to.status, 'confirmed', 'transferred reservation confirmed in target');
+  assertEq(transfer.json.from.status, 'transferred', 'source reservation marked transferred');
+  assertEq(transfer.json.movedCharges, 1, 'folio charges moved with the guest');
+
+  const newRes = await api(GATEWAY, 'GET', `/v1/core-pms/reservations/${transfer.json.to.code}`, undefined, auth);
+  assertEq(newRes.json.totalCents, 30000, 'transferred reservation repriced with target rates');
+  assertEq(newRes.json.charges.length, 1, 'charge visible in target folio');
+
+  let loyaltyMoved = false;
+  for (let i = 0; i < 8 && !loyaltyMoved; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    const profiles = await api(CRM, 'GET', `/hotels/${sisterId}/profiles`);
+    const profile = (profiles.json ?? []).find((p) => p.email === 'g@example.com');
+    if (!profile) continue;
+    const loyalty = await api(CRM, 'GET', `/loyalty/${profile.id}`);
+    loyaltyMoved = loyalty.status === 200 && Number(loyalty.json.points) >= 5;
+  }
+  assertEq(loyaltyMoved, true, 'loyalty balance follows guest to target hotel');
+
   // Hub backoff
   const webhook = await api(HUB, 'POST', '/subscriptions', { url: 'http://127.0.0.1:9/nowhere', eventType: 'reservation.created' });
   assertEq(webhook.status, 201, 'hub subscription created');

@@ -145,6 +145,27 @@ los PMS internacionales.
   node --test --experimental-test-coverage en CI, migraciones automáticas al
   arrancar y docker-compose.prod.yml con Caddy TLS + Redis persistente.
 
+## Traspaso de clientes entre hoteles
+
+Flujo "walk" entre hoteles hermanos, como en una cadena real:
+
+- `POST /reservations/:code/transfer` (core-pms) con `targetHotelId`, opcionalmente
+  `roomTypeId`/`ratePlanId`; si no se indican, mapea la categoría por código
+  (STD → STD) y aplica la tarifa más económica del destino.
+- Requiere `rgpdConsent: true` y registra base legal (`consent | contract |
+  legitimate_interest`), texto de consentimiento y usuario solicitante
+  (cabecera `x-user-id`) en la tabla de auditoría `reservation_transfers`:
+  mover datos personales entre hoteles (posibles entidades legales distintas)
+  exige base legal y rastro auditable.
+- Dentro de una transacción: copia/reesponde el huésped en el hotel destino
+  (dedupe por email), crea la reserva re-precada con las tarifas destino
+  (respetando min-stay y closed-to-arrival), traslada los cargos del folio y
+  marca la reserva origen como `transferred` (no cuenta como cancelación ni
+  bloquea disponibilidad).
+- Publica `reservation.transferred`: el CRM crea el perfil en el destino, copia
+  VIP/preferencias y **traslada el saldo de loyalty** (ledger con salidas y
+  entradas), para que los puntos sigan al huésped como en un programa de cadena.
+
 ## Pendiente — integraciones reales (roadmap)
 
 - Pagos reales: Redsys (imprescindible en España) y/o Stripe/Adyen con tokenización,
