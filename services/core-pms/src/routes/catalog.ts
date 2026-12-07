@@ -135,6 +135,21 @@ export async function registerCatalogRoutes(app: FastifyInstance, db: Db): Promi
     return cast(await db.query('SELECT * FROM guests WHERE hotel_id = $1 ORDER BY last_name', [request.params.hotelId]));
   });
 
+  app.get<{ Querystring: unknown }>('/guests/search', async (request) => {
+    const input = z.object({ q: z.string().min(2) }).parse(request.query);
+    const like = `%${input.q}%`;
+    const rows = await db.query(
+      `SELECT g.id, g.hotel_id AS "hotelId", h.name AS "hotelName", g.email, g.first_name AS "firstName",
+              g.last_name AS "lastName", g.phone, g.created_at AS "createdAt"
+       FROM guests g JOIN hotels h ON h.id = g.hotel_id
+       WHERE g.email ILIKE $1 OR g.first_name ILIKE $1 OR g.last_name ILIKE $1 OR g.phone ILIKE $1
+       ORDER BY g.last_name, g.first_name
+       LIMIT 50`,
+      [like]
+    );
+    return cast(rows);
+  });
+
   app.get<{ Params: { guestId: string } }>('/guests/:guestId', async (request) => {
     const guest = await db.queryOne('SELECT * FROM guests WHERE id = $1', [request.params.guestId]);
     if (!guest) throw NotFoundError(`guest ${request.params.guestId} not found`);

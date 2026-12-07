@@ -130,10 +130,47 @@ los PMS internacionales.
 - **RGPD activo**: registro de consentimientos por finalidad, exportación de datos
   del huésped (GET /profiles/:id/export), anonimización automática de perfiles
   inactivos (POST /admin/anonymize?inactiveYears=N) y borrado ya existente.
+- **Bus de eventos opcional**: con `AMQP_URL` el hub publica el outbox del PMS a un
+  exchange tópico de RabbitMQ (`sistema.events`, routing key = tipo de evento,
+  at-least-once, mensajes persistentes); sin RabbitMQ sigue funcionando el polling.
+- **Observabilidad completa**: Prometheus scrapea `/metrics` de los 18 servicios y
+  Grafana viene preprovisionado (datasource + dashboard de req/s, errores 5xx y
+  latencia p95). El gateway añade CORS y rate-limit global (300 req/min).
+- **Panel de Ingresos**: la app admin añade forecast de ocupación a 30 días, curva
+  de precios vs compset (nuevo endpoint `GET /compset/:hotelId/curve` en revenue,
+  expuesto por BI en `GET /hotels/:hotelId/compset`) y pickup de reservas
+  (`GET /hotels/:hotelId/pickup`).
 - **Calidad**: tests de integración por servicio (core-pms, crm, gateway) con
   fastify.inject + Postgres real, contract tests de PmsClient, cobertura con
   node --test --experimental-test-coverage en CI, migraciones automáticas al
   arrancar y docker-compose.prod.yml con Caddy TLS + Redis persistente.
+
+## Traspaso de clientes entre hoteles
+
+Flujo "walk" entre hoteles hermanos, como en una cadena real:
+
+- `POST /reservations/:code/transfer` (core-pms) con `targetHotelId`, opcionalmente
+  `roomTypeId`/`ratePlanId`; si no se indican, mapea la categoría por código
+  (STD → STD) y aplica la tarifa más económica del destino.
+- Requiere `rgpdConsent: true` y registra base legal (`consent | contract |
+  legitimate_interest`), texto de consentimiento y usuario solicitante
+  (cabecera `x-user-id`) en la tabla de auditoría `reservation_transfers`:
+  mover datos personales entre hoteles (posibles entidades legales distintas)
+  exige base legal y rastro auditable.
+- Dentro de una transacción: copia/reesponde el huésped en el hotel destino
+  (dedupe por email), crea la reserva re-precada con las tarifas destino
+  (respetando min-stay y closed-to-arrival), traslada los cargos del folio y
+  marca la reserva origen como `transferred` (no cuenta como cancelación ni
+  bloquea disponibilidad).
+- `GET /guests/search?q=` (core-pms): busca clientes por nombre, email o teléfono
+  en **todos los hoteles** de la cadena, devolviendo el hotel de origen; es la
+  base del buscador global de Recepción.
+- En `apps/admin` (Recepción): buscador global de clientes (con salto al hotel de
+  origen) y formulario de traspaso en el folio (hotel destino, motivo y checkbox
+  obligatorio de consentimiento RGPD).
+- Publica `reservation.transferred`: el CRM crea el perfil en el destino, copia
+  VIP/preferencias y **traslada el saldo de loyalty** (ledger con salidas y
+  entradas), para que los puntos sigan al huésped como en un programa de cadena.
 
 ## Pendiente — integraciones reales (roadmap)
 

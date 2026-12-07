@@ -50,7 +50,7 @@ revenue/payments/ops/fnb/leisure/crm/messaging/checkin/finance/bi ──► PmsC
 
 | App | Descripción |
 |---|---|
-| `apps/admin` | Panel de administración (React + Vite): dashboard KPIs + alertas RevPAR, recepción, housekeeping, finanzas P&L; login JWT contra el gateway |
+| `apps/admin` | Panel de administración (React + Vite): dashboard KPIs + alertas RevPAR, ingresos (forecast, curva compset, pickup), recepción, housekeeping, finanzas P&L; login JWT contra el gateway |
 | `apps/widget` | Widget de reserva embebible multi-propiedad (un `<script>` para la web del hotel) |
 | `apps/guest` | Web de huésped: check-in digital por token, OCR opcional de documento y mobile key/PIN |
 
@@ -63,8 +63,24 @@ revenue/payments/ops/fnb/leisure/crm/messaging/checkin/finance/bi ──► PmsC
 
 ```bash
 docker compose up --build
-# core-pms         http://localhost:3001   ...   infra http://localhost:3016
-# (todos los puertos 3001-3016 quedan publicados en el host)
+# core-pms http://localhost:3001 ... infra 3016, gateway 3017, dw 3018
+# Prometheus :9090 · Grafana :3030 (admin/admin) · Redis :6379
+# (todos los puertos 3001-3018 quedan publicados en el host)
+```
+
+Bus de eventos opcional (RabbitMQ):
+
+```bash
+docker compose --profile bus up -d rabbitmq
+export AMQP_URL=amqp://localhost:5672
+# el hub publica el outbox del PMS al exchange tópico `sistema.events`
+```
+
+Producción (overlay con Caddy TLS + Redis persistente):
+
+```bash
+export DOMAIN=hotels.example.com ACME_EMAIL=admin@example.com JWT_SECRET=$(openssl rand -hex 32)
+docker compose -f docker-compose.yml -f docker-compose.prod.yml up --build -d
 ```
 
 ## Puesta en marcha local
@@ -88,6 +104,9 @@ Variables de entorno:
 | `PMS_API_KEY` | todos | Si se define en core-pms, obligatoria como cabecera `x-api-key` en el resto |
 | `JWT_SECRET` | gateway | Secreto HS256 para los tokens de login del gateway |
 | `REDIS_URL` | opcional | Si se define, la caché de cotizaciones/KPIs usa Redis en vez de memoria |
+| `AMQP_URL` | hub | Si se define, publica los eventos del outbox a RabbitMQ (exchange `sistema.events`) |
+| `REVENUE_BASE_URL` | bi | URL del servicio revenue para la curva compset (por defecto `http://localhost:3004`) |
+| `RATE_LIMIT_MAX` | gateway | Máximo de peticiones por minuto por IP (300 por defecto) |
 | `PORT` | todos | Puerto de escucha (3001-3018) |
 
 ## Ejemplo de flujo completo
@@ -140,7 +159,9 @@ node scripts/smoke-platform.js# gateway + dw + forecast + backoff + alertas BI
 4. ✅ Fase 4: CRM + loyalty + upselling + mensajería + check-in digital (SES.Hospedajes) + mobile keys
 5. ✅ Fase 5: USALI + Verifactu/Facturae + IEET + RRHH + BI (RevPAR/ADR/INE)
 6. ✅ Fase 6: hub de integraciones (webhooks) + IoT/BMS + Wi-Fi + cerraduras
-7. ✅ Fase 7 — Plataforma y producto: API Gateway (JWT/roles/auditoría RGPD), apps admin/widget/huésped, Swagger por servicio, Prometheus + pino + `x-request-id`, caché de cotizaciones, backoff en webhooks, forecast de demanda + restricciones + overbooking, data warehouse + dashboards ESG, RGPD activo (consentimientos/export/anonimización), tests de integración y de contrato
+7.5 ✅ Traspaso entre hoteles: `POST /reservations/:code/transfer` mueve huésped y reserva a un hotel hermano (valida disponibilidad, mapea la categoría de habitación por código, re-precia con las tarifas destino, traslada el folio) con **consentimiento RGPD obligatorio** (`rgpdConsent`), base legal registrada y auditoría en `reservation_transfers`; el loyalty sigue al huésped y el evento `reservation.transferred` notifica a CRM/mensajería.
+7.6 ✅ Buscador de clientes entre hoteles: `GET /guests/search?q=` (nombre/email/teléfono, con hotel de origen) y en Recepción: búsqueda global, y traspaso de reserva a hotel hermano con checkbox de consentimiento RGPD.
+8. ✅ Fase 7 — Plataforma y producto: API Gateway (JWT/roles/auditoría RGPD, CORS, rate-limit), apps admin (con página de Ingresos: forecast/compset/pickup)/widget/huésped, Swagger por servicio, Prometheus + Grafana + pino + `x-request-id`, caché de cotizaciones, bus de eventos opcional (RabbitMQ) + backoff en webhooks, forecast de demanda + restricciones + overbooking, data warehouse + dashboards ESG, RGPD activo (consentimientos/export/anonimización), tests de integración y de contrato
 
 ## Pendiente — integraciones reales (bloque 1)
 

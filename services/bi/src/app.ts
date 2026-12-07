@@ -19,7 +19,7 @@ interface ReservationLite {
 
 const BLOCKING = new Set(['pending', 'confirmed', 'checked_in', 'checked_out']);
 
-export async function registerRoutes(app: FastifyInstance, pms: PmsClient, cache: Cache): Promise<void> {
+export async function registerRoutes(app: FastifyInstance, pms: PmsClient, cache: Cache, revenue?: PmsClient): Promise<void> {
   app.get<{ Params: { hotelId: string }; Querystring: unknown }>('/hotels/:hotelId/kpis', async (request) => {
     const query = z.object({ from: isoDate, to: isoDate }).parse(request.query);
     if (query.to <= query.from) throw ValidationError('to must be after from');
@@ -73,6 +73,50 @@ export async function registerRoutes(app: FastifyInstance, pms: PmsClient, cache
       byNight: Array.from(byNight.entries()).map(([date, v]) => ({ date, ...v })),
       byChannel: Array.from(byChannel.entries()).map(([channel, v]) => ({ channel, ...v }))
     };
+  });
+
+  app.get<{ Params: { hotelId: string }; Querystring: unknown }>('/hotels/:hotelId/pickup', async (request) => {
+    const query = z.object({ from: isoDate, to: isoDate }).parse(request.query);
+    if (query.to <= query.from) throw ValidationError('to must be after from');
+    const reservations = await cachedJson(
+      cache,
+      `pickup:${request.params.hotelId}:${query.from}:${query.to}`,
+      60,
+      async () =>
+        await pms.request<Array<Record<string, unknown>>>('GET', `/hotels/${request.params.hotelId}/reservations?from=${query.from}&to=${query.to}`)
+    );
+    const byDay = new Map<string, { bookings: number; roomNights: number; revenueCents: number }>();
+    for (const res of reservations as Array<{ createdAt?: string; status?: string; checkIn?: string; checkOut?: string; totalCents?: number }>) {
+      if (!res.createdAt || !BLOCKING.has(String(res.status))) continue;
+      const day = String(res.createdAt).slice(0, 10);
+      const roomNights = res.checkIn && res.checkOut ? nightsBetween(res.checkIn, res.checkOut).length : 0;
+      const entry = byDay.get(day) ?? { bookings: 0, roomNights: 0, revenueCents: 0 };
+      entry.bookings += 1;
+      entry.roomNights += roomNights;
+      entry.revenueCents += Number(res.totalCents ?? 0);
+      byDay.set(day, entry);
+    }
+    return {
+      hotelId: request.params.hotelId,
+      from: query.from,
+      to: query.to,
+      series: Array.from(byDay.entries())
+        .map(([date, v]) => ({ date, ...v }))
+        .sort((a, b) => (a.date < b.date ? -1 : 1))
+    };
+  });
+
+  app.get<{ Params: { hotelId: string }; Querystring: unknown }>('/hotels/:hotelId/compset', async (request) => {
+    const query = z.object({ from: isoDate, to: isoDate }).parse(request.query);
+    if (query.to <= query.from) throw ValidationError('to must be after from');
+    if (!revenue) return { hotelId: request.params.hotelId, from: query.from, to: query.to, curve: [], competitors: [], marketIndex: null };
+    return await cachedJson(
+      cache,
+      `compset:${request.params.hotelId}:${query.from}:${query.to}`,
+      60,
+      async () =>
+        await revenue.request<Record<string, unknown>>('GET', `/compset/${request.params.hotelId}/curve?from=${query.from}&to=${query.to}`)
+    );
   });
 
   app.get<{ Params: { hotelId: string }; Querystring: unknown }>('/hotels/:hotelId/ine-export', async (request, reply) => {

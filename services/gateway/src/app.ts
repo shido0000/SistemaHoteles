@@ -84,7 +84,15 @@ function roleAllowed(role: string, minRole: 'any' | 'manager'): boolean {
 }
 
 export async function registerRoutes(app: FastifyInstance, db: Db, options: { jwtSecret: string; routes: ServiceRoute[] }): Promise<void> {
+  const cors = (await import('@fastify/cors')).default;
+  const rateLimit = (await import('@fastify/rate-limit')).default;
   const replyFrom = (await import('@fastify/reply-from')).default;
+  await app.register(cors, { origin: true });
+  await app.register(rateLimit, {
+    global: true,
+    max: Number(process.env.RATE_LIMIT_MAX ?? 300),
+    timeWindow: '1 minute'
+  });
   for (const route of options.routes) {
     await app.register(
       async (scope) => {

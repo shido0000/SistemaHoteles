@@ -17,6 +17,7 @@ export class Db {
     const migrationsDir = join(__dirname, '..', 'migrations');
     const client = await this.pool.connect();
     try {
+      await client.query('SELECT pg_advisory_lock(913733001)');
       await client.query('CREATE TABLE IF NOT EXISTS schema_migrations (name TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())');
       const applied = await client.query<{ name: string }>('SELECT name FROM schema_migrations');
       const appliedNames = new Set(applied.rows.map((r) => r.name));
@@ -35,6 +36,7 @@ export class Db {
         }
       }
     } finally {
+      await client.query('SELECT pg_advisory_unlock(913733001)').catch(() => undefined);
       client.release();
     }
   }
@@ -47,6 +49,31 @@ export class Db {
   async queryOne<T extends QueryRow = QueryRow>(text: string, params: unknown[] = []): Promise<T | null> {
     const rows = await this.query<T>(text, params);
     return rows[0] ?? null;
+  }
+
+  async transaction<T>(fn: (tx: Pick<Db, 'query' | 'queryOne'>) => Promise<T>): Promise<T> {
+    const client = await this.pool.connect();
+    const tx = {
+      query: async <U extends QueryRow = QueryRow>(text: string, params: unknown[] = []): Promise<U[]> => {
+        const result = await client.query(text, params as never[]);
+        return result.rows as U[];
+      },
+      queryOne: async <U extends QueryRow = QueryRow>(text: string, params: unknown[] = []): Promise<U | null> => {
+        const result = await client.query(text, params as never[]);
+        return (result.rows[0] as U) ?? null;
+      }
+    };
+    try {
+      await client.query('BEGIN');
+      const result = await fn(tx);
+      await client.query('COMMIT');
+      return result;
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 
   async close(): Promise<void> {

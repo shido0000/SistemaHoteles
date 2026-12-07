@@ -43,6 +43,54 @@ export function createCrmEventHandlers(db: Db, pms: PmsClient): Record<string, (
       if (!payload.hotelId || !payload.guestId) return;
       await upsertProfile(db, pms, payload.hotelId, payload.guestId);
     },
+    'reservation.transferred': async (event) => {
+      const payload = event.payload as {
+        hotelId?: string;
+        guestId?: string;
+        toHotelId?: string;
+        newGuestId?: string;
+      };
+      if (!payload.hotelId || !payload.guestId || !payload.toHotelId || !payload.newGuestId) return;
+      const newProfileId = await upsertProfile(db, pms, payload.toHotelId, payload.newGuestId);
+      const sourceProfile = await db.queryOne<Record<string, unknown>>(
+        'SELECT * FROM profiles WHERE hotel_id = $1 AND pms_guest_id = $2',
+        [payload.hotelId, payload.guestId]
+      );
+      if (!sourceProfile) return;
+      await db.query('UPDATE profiles SET vip = $2, preferences = $3 WHERE id = $1', [
+        newProfileId,
+        sourceProfile.vip ?? false,
+        JSON.stringify(sourceProfile.preferences ?? {})
+      ]);
+      const sourceAccount = await db.queryOne<{ id: string; points: number }>(
+        'SELECT id, points FROM loyalty_accounts WHERE profile_id = $1',
+        [sourceProfile.id as string]
+      );
+      const targetAccount = await db.queryOne<{ id: string }>(
+        'SELECT id FROM loyalty_accounts WHERE profile_id = $1',
+        [newProfileId]
+      );
+      if (!sourceAccount || !targetAccount || sourceAccount.points <= 0) return;
+      await db.transaction(async (tx) => {
+        await tx.query('UPDATE loyalty_accounts SET points = 0 WHERE id = $1', [sourceAccount.id]);
+        await tx.query('UPDATE loyalty_accounts SET points = points + $1 WHERE id = $2', [
+          sourceAccount.points,
+          targetAccount!.id
+        ]);
+        await tx.query('INSERT INTO loyalty_ledger (id, account_id, delta, reason) VALUES ($1, $2, $3, $4)', [
+          randomUUID(),
+          sourceAccount.id,
+          -sourceAccount.points,
+          'reservation.transferred (out)'
+        ]);
+        await tx.query('INSERT INTO loyalty_ledger (id, account_id, delta, reason) VALUES ($1, $2, $3, $4)', [
+          randomUUID(),
+          targetAccount!.id,
+          sourceAccount.points,
+          'reservation.transferred (in)'
+        ]);
+      });
+    },
     'charge.posted': async (event) => {
       const payload = event.payload as { reservationId?: string; amountCents?: number };
       if (!payload.reservationId || !payload.amountCents) return;

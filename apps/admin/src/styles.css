@@ -131,3 +131,16 @@ button {
   background: #fff;
   border-radius: 8px;
 }
+
+.notice {
+  background: #ecfdf5;
+  border: 1px solid #16a34a;
+  color: #166534;
+  padding: 0.5rem 0.75rem;
+  border-radius: 6px;
+}
+
+.muted {
+  color: #64748b;
+  font-size: 0.9rem;
+}

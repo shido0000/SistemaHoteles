@@ -48,15 +48,16 @@ async function main() {
   const recs = await api(REVENUE, 'POST', `/rms/${hotelId}/recommendations`, { checkIn: '2026-05-10', checkOut: '2026-05-13' });
   assertEq(recs.status, 200, 'rms recommendations');
   const rec = recs.json.recommendations[0];
-  assertEq(rec.occupancyPct, 60, 'occupancy 60%');
+  assertEq(rec.currentOccupancyPct, 60, 'current occupancy 60%');
+  assertEq(rec.occupancyPct, 42, 'blended occupancy 42% (0.7*60 + 0.3*forecast 0)');
   assertEq(rec.compsetIndex, 113.33, 'compset index 113.33');
-  assertEq(rec.suggestedPriceCents, 15750, 'suggested 15750 (60% occ -> 0bps, index>110 -> +500bps)');
+  assertEq(rec.suggestedPriceCents, 14250, 'suggested 14250 (42% occ -> -1000bps, index>110 -> +500bps)');
 
   const apply = await api(REVENUE, 'POST', `/rms/${hotelId}/apply`, { ratePlanId, checkIn: '2026-05-10', checkOut: '2026-05-13' });
   assertEq(apply.status, 200, 'rms apply');
-  assertEq(apply.json.newPriceCents, 15750, 'applied new price 15750');
+  assertEq(apply.json.newPriceCents, 14250, 'applied new price 14250');
   const plans = await api(PMS, 'GET', `/hotels/${hotelId}/rate-plans`);
-  assertEq(Number(plans.json[0].base_price_cents), 15750, 'PMS rate plan updated by RMS');
+  assertEq(Number(plans.json[0].base_price_cents), 14250, 'PMS rate plan updated by RMS');
 
   const ca = await api(REVENUE, 'POST', `/crs/${hotelId}/corporate-accounts`, { name: 'Acme Corp', rateCode: 'ACME', discountPct: 10 });
   assertEq(ca.status, 201, 'corporate account created');

@@ -177,6 +177,32 @@ export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClien
     };
   });
 
+  app.get<{ Params: { hotelId: string }; Querystring: unknown }>('/compset/:hotelId/curve', async (request) => {
+    const query = z.object({ from: isoDate, to: isoDate }).parse(request.query);
+    const rows = await db.query(
+      `SELECT stay_date::text AS date, AVG(price_cents)::numeric AS market_cents, COUNT(DISTINCT competitor) AS competitors
+       FROM compset_rates
+       WHERE hotel_id = $1 AND stay_date >= $2::date AND stay_date < $3::date
+       GROUP BY stay_date ORDER BY stay_date`,
+      [request.params.hotelId, query.from, query.to]
+    );
+    const plans = (await pms.request<Array<Record<string, unknown>>>('GET', `/hotels/${request.params.hotelId}/rate-plans`)) ?? [];
+    const ourAvg = plans.length
+      ? Math.round(plans.reduce((acc, p) => acc + Number(p.base_price_cents), 0) / plans.length)
+      : null;
+    return {
+      hotelId: request.params.hotelId,
+      from: query.from,
+      to: query.to,
+      ourAvgPriceCents: ourAvg,
+      curve: cast<{ date: string; market_cents: string; competitors: string }>(rows).map((r) => ({
+        date: r.date,
+        marketAvgPriceCents: Math.round(Number(r.market_cents)),
+        competitors: Number(r.competitors)
+      }))
+    };
+  });
+
   app.post<{ Params: { hotelId: string }; Body: unknown }>('/rms/:hotelId/recommendations', async (request) => {
     const input = z.object({ checkIn: isoDate, checkOut: isoDate }).parse(request.body);
     if (input.checkOut <= input.checkIn) throw ValidationError('checkOut must be after checkIn');

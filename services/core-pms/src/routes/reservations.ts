@@ -31,6 +31,16 @@ const chargeInput = z.object({
   amountCents: z.coerce.number().int().min(0)
 });
 
+const transferInput = z.object({
+  targetHotelId: z.string().uuid(),
+  roomTypeId: z.string().uuid().optional(),
+  ratePlanId: z.string().uuid().optional(),
+  reason: z.string().min(1).optional(),
+  rgpdConsent: z.boolean(),
+  rgpdBasis: z.enum(['consent', 'contract', 'legitimate_interest']).default('consent'),
+  consentText: z.string().min(1).optional()
+});
+
 function cast<T>(rows: QueryRow[]): T[] {
   return rows as unknown as T[];
 }
@@ -304,6 +314,167 @@ export async function registerReservationRoutes(app: FastifyInstance, db: Db): P
     const row = await db.queryOne("UPDATE reservations SET status = 'cancelled' WHERE id = $1 RETURNING *", [reservation.id]);
     await recordEvent(db, 'reservation.cancelled', reservationEventData(row as QueryRow));
     return serializeReservation(row as QueryRow);
+  });
+
+  app.post<{ Params: { code: string }; Body: unknown }>('/reservations/:code/transfer', async (request, reply) => {
+    const input = transferInput.parse(request.body);
+    if (!input.rgpdConsent) {
+      throw ValidationError(
+        'transferring guest personal data between hotels requires explicit RGPD consent (rgpdConsent: true)'
+      );
+    }
+    const reservation = await requireReservation(db, request.params.code);
+    const checkIn = isoDay(reservation.check_in);
+    const checkOut = isoDay(reservation.check_out);
+    if (reservation.status !== 'pending' && reservation.status !== 'confirmed') {
+      throw ConflictError(`cannot transfer a ${String(reservation.status)} reservation`);
+    }
+    if (reservation.hotel_id === input.targetHotelId) {
+      throw ValidationError('target hotel must be different from the current hotel');
+    }
+
+    const targetHotel = await db.queryOne('SELECT * FROM hotels WHERE id = $1', [input.targetHotelId]);
+    if (!targetHotel) throw NotFoundError(`hotel ${input.targetHotelId} not found`);
+
+    let roomTypeId = input.roomTypeId ?? (reservation.room_type_id as string);
+    let roomType = await db.queryOne('SELECT * FROM room_types WHERE id = $1 AND hotel_id = $2', [
+      roomTypeId,
+      input.targetHotelId
+    ]);
+    if (!roomType && !input.roomTypeId) {
+      const sourceRoomType = await db.queryOne('SELECT code FROM room_types WHERE id = $1', [reservation.room_type_id]);
+      if (sourceRoomType) {
+        roomType = await db.queryOne('SELECT * FROM room_types WHERE hotel_id = $1 AND code = $2', [
+          input.targetHotelId,
+          sourceRoomType.code
+        ]);
+        if (roomType) roomTypeId = roomType.id as string;
+      }
+    }
+    if (!roomType) {
+      throw NotFoundError(`room type ${roomTypeId} does not belong to hotel ${input.targetHotelId}`);
+    }
+    if ((reservation.adults as number) + (reservation.children as number) > (roomType.max_occupancy as number)) {
+      throw ValidationError(`occupancy exceeds max ${String(roomType.max_occupancy)}`);
+    }
+
+    const sourceGuest = await db.queryOne('SELECT * FROM guests WHERE id = $1', [reservation.guest_id]);
+    if (!sourceGuest) throw NotFoundError(`guest ${String(reservation.guest_id)} not found`);
+
+    const ratePlan = input.ratePlanId
+      ? await db.queryOne('SELECT * FROM rate_plans WHERE id = $1 AND room_type_id = $2', [input.ratePlanId, roomTypeId])
+      : await db.queryOne('SELECT * FROM rate_plans WHERE room_type_id = $1 ORDER BY base_price_cents ASC LIMIT 1', [roomTypeId]);
+    if (!ratePlan) throw NotFoundError(`no rate plan found for room type ${roomTypeId} in hotel ${input.targetHotelId}`);
+    const nightsRequested = nightsBetween(checkIn, checkOut).length;
+    if (nightsRequested < Number(ratePlan.min_stay ?? 1)) {
+      throw ValidationError(`rate plan ${String(ratePlan.code)} requires a minimum stay of ${String(ratePlan.min_stay)} nights`);
+    }
+    if (ratePlan.closed_to_arrival) {
+      throw ValidationError(`rate plan ${String(ratePlan.code)} is closed to arrival`);
+    }
+
+    await assertAvailability(db, input.targetHotelId, roomTypeId, checkIn, checkOut);
+    const quote = quoteStay(
+      ratePlan.base_price_cents as number,
+      checkIn,
+      checkOut,
+      String(targetHotel.currency ?? 'EUR')
+    );
+
+    const result = await db.transaction(async (tx) => {
+      let targetGuestId: string | null = null;
+      if (sourceGuest.email) {
+        const existing = await tx.queryOne('SELECT id FROM guests WHERE hotel_id = $1 AND email = $2', [
+          input.targetHotelId,
+          sourceGuest.email
+        ]);
+        if (existing) targetGuestId = existing.id as string;
+      }
+      if (!targetGuestId) {
+        const created = await tx.queryOne(
+          'INSERT INTO guests (id, hotel_id, email, first_name, last_name, phone, language) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id',
+          [
+            randomUUID(),
+            input.targetHotelId,
+            sourceGuest.email ?? null,
+            sourceGuest.first_name,
+            sourceGuest.last_name,
+            sourceGuest.phone ?? null,
+            sourceGuest.language
+          ]
+        );
+        targetGuestId = created!.id as string;
+      }
+
+      const newReservation = await tx.queryOne(
+        `INSERT INTO reservations (id, hotel_id, code, guest_id, room_type_id, rate_plan_id, channel, status, check_in, check_out, adults, children, total_cents, currency)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'confirmed', $8::date, $9::date, $10, $11, $12, $13) RETURNING *`,
+        [
+          randomUUID(),
+          input.targetHotelId,
+          `RES-${randomUUID().slice(0, 8).toUpperCase()}`,
+          targetGuestId,
+          roomTypeId,
+          ratePlan.id,
+          reservation.channel,
+          checkIn,
+          checkOut,
+          reservation.adults,
+          reservation.children,
+          quote.subtotalCents,
+          quote.currency
+        ]
+      );
+
+      const movedCharges = await tx.query(
+        'UPDATE reservation_charges SET reservation_id = $1 WHERE reservation_id = $2 RETURNING id',
+        [newReservation!.id, reservation.id]
+      );
+
+      await tx.query("UPDATE reservations SET status = 'transferred' WHERE id = $1", [reservation.id]);
+
+      await tx.query(
+        `INSERT INTO reservation_transfers
+           (id, reservation_id, new_reservation_id, from_hotel_id, to_hotel_id, from_guest_id, to_guest_id, reason, rgpd_basis, consent_text, requested_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+        [
+          randomUUID(),
+          reservation.id,
+          newReservation!.id,
+          reservation.hotel_id,
+          input.targetHotelId,
+          sourceGuest.id,
+          targetGuestId,
+          input.reason ?? null,
+          input.rgpdBasis,
+          input.consentText ?? null,
+          request.headers['x-user-id'] ?? null
+        ]
+      );
+
+      return { newReservation: newReservation as QueryRow, movedCharges: movedCharges.length, targetGuestId };
+    });
+
+    await recordEvent(db, 'reservation.transferred', {
+      reservationId: reservation.id,
+      code: reservation.code,
+      hotelId: reservation.hotel_id,
+      guestId: reservation.guest_id,
+      toHotelId: input.targetHotelId,
+      newReservationId: result.newReservation.id,
+      newCode: result.newReservation.code,
+      newGuestId: result.targetGuestId,
+      reason: input.reason ?? null,
+      rgpdBasis: input.rgpdBasis
+    });
+
+    reply.code(201);
+    return {
+      from: serializeReservation(await requireReservation(db, request.params.code)),
+      to: serializeReservation(result.newReservation),
+      movedCharges: result.movedCharges,
+      rgpdBasis: input.rgpdBasis
+    };
   });
 
   app.post<{ Params: { code: string }; Body: unknown }>('/reservations/:code/charges', async (request, reply) => {
