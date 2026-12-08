@@ -314,6 +314,116 @@ export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClien
     }
   );
 
+  app.get<{ Params: { hotelId: string }; Querystring: unknown }>('/hotels/:hotelId/iva/390', async (request) => {
+    const query = z
+      .object({ year: z.coerce.number().int().min(2000).max(2100) })
+      .parse(request.query);
+    const byQuarter = [];
+    const seriesMap = new Map<string, { baseCents: number; ivaCents: number; totalCents: number; count: number }>();
+    let annualBaseCents = 0;
+    let annualIvaCents = 0;
+    let annualTotalCents = 0;
+    let invoiceCount = 0;
+    let rectificationCount = 0;
+    for (let quarter = 1; quarter <= 4; quarter++) {
+      const { from, toExclusive } = quarterRange(query.year, quarter);
+      const rows = await db.query(
+        `SELECT series, kind, base_cents, iva_cents, total_cents
+         FROM invoices
+         WHERE hotel_id = $1 AND status IN ('issued', 'rectified')
+           AND issued_at >= $2::timestamptz AND issued_at < $3::timestamptz`,
+        [request.params.hotelId, from, toExclusive]
+      );
+      let qBase = 0;
+      let qIva = 0;
+      let qTotal = 0;
+      for (const inv of cast<{ series: string; kind: string; base_cents: number | string; iva_cents: number | string; total_cents: number | string }>(rows)) {
+        const base = Number(inv.base_cents);
+        const iva = Number(inv.iva_cents);
+        const total = Number(inv.total_cents);
+        qBase += base;
+        qIva += iva;
+        qTotal += total;
+        annualBaseCents += base;
+        annualIvaCents += iva;
+        annualTotalCents += total;
+        if (inv.kind === 'rectification') rectificationCount += 1;
+        else invoiceCount += 1;
+        const agg = seriesMap.get(inv.series) ?? { baseCents: 0, ivaCents: 0, totalCents: 0, count: 0 };
+        agg.baseCents += base;
+        agg.ivaCents += iva;
+        agg.totalCents += total;
+        agg.count += 1;
+        seriesMap.set(inv.series, agg);
+      }
+      byQuarter.push({
+        quarter,
+        period: { from, to: toExclusive },
+        casilla01BaseCents: qBase,
+        casilla03CuotaCents: qIva,
+        totalCents: qTotal
+      });
+    }
+    return {
+      hotelId: request.params.hotelId,
+      model: '390',
+      year: query.year,
+      annualBaseCents,
+      annualCuotaCents: annualIvaCents,
+      annualTotalCents,
+      invoiceCount,
+      rectificationCount,
+      byQuarter,
+      bySeries: Array.from(seriesMap.entries())
+        .map(([series, agg]) => ({ series, ...agg }))
+        .sort((a, b) => a.series.localeCompare(b.series))
+    };
+  });
+
+  app.get<{ Params: { hotelId: string; year: string } }>(
+    '/hotels/:hotelId/iva/390/:year/export',
+    async (request, reply) => {
+      const params = z
+        .object({ year: z.coerce.number().int().min(2000).max(2100) })
+        .parse(request.params);
+      const rows = await db.query(
+        `SELECT series, number, issued_at, reservation_code, kind, base_cents, iva_cents, total_cents
+         FROM invoices
+         WHERE hotel_id = $1 AND status IN ('issued', 'rectified')
+           AND issued_at >= $2::timestamptz AND issued_at < $3::timestamptz
+         ORDER BY issued_at`,
+        [request.params.hotelId, `${params.year}-01-01`, `${params.year + 1}-01-01`]
+      );
+      const lines = ['serie;numero;fecha;reserva;tipo;base_cents;iva_cents;total_cents'];
+      for (const inv of cast<{
+        series: string;
+        number: string;
+        issued_at: string;
+        reservation_code: string;
+        kind: string;
+        base_cents: number | string;
+        iva_cents: number | string;
+        total_cents: number | string;
+      }>(rows)) {
+        lines.push(
+          [
+            inv.series,
+            inv.number,
+            new Date(inv.issued_at).toISOString().slice(0, 10),
+            inv.reservation_code,
+            inv.kind,
+            Number(inv.base_cents),
+            Number(inv.iva_cents),
+            Number(inv.total_cents)
+          ].join(';')
+        );
+      }
+      reply.header('content-type', 'text/csv; charset=utf-8');
+      reply.header('content-disposition', `attachment; filename="390-${params.year}.csv"`);
+      return lines.join('\n');
+    }
+  );
+
   app.get<{ Params: { hotelId: string }; Querystring: unknown }>('/hotels/:hotelId/fiscal-close', async (request) => {
     const query = z.object({ year: z.coerce.number().int().min(2000).max(2100) }).parse(request.query);
     const from = `${query.year}-01-01`;

@@ -24,6 +24,7 @@ const bookingInput = z.object({
   adults: z.coerce.number().int().min(1).default(2),
   children: z.coerce.number().int().min(0).default(0),
   promoCode: z.string().min(1).optional(),
+  depositPct: z.coerce.number().int().min(1).max(100).optional(),
   guest: z.object({
     email: z.string().email(),
     firstName: z.string().min(1),
@@ -119,7 +120,14 @@ function findRestrictionViolation(
   return null;
 }
 
-export function buildApp(pms: PmsClient, db?: Db, cache: Cache = new MemoryCache()): FastifyInstance {
+interface PaymentIntent {
+  id: string;
+  status: string;
+  amount_cents: number;
+  currency: string;
+}
+
+export function buildApp(pms: PmsClient, db?: Db, cache: Cache = new MemoryCache(), paymentsBaseUrl?: string): FastifyInstance {
   const app = Fastify({ logger: false });
 
   app.get('/healthz', async () => ({ status: 'ok', service: 'booking-engine' }));
@@ -240,12 +248,34 @@ export function buildApp(pms: PmsClient, db?: Db, cache: Cache = new MemoryCache
       }
     }
 
+    let paymentIntent: PaymentIntent | null = null;
+    if (input.depositPct && paymentsBaseUrl) {
+      const netTotalCents = Math.max(0, Number(reservation.totalCents ?? 0) - discountCents);
+      const depositCents = Math.round((netTotalCents * input.depositPct) / 100);
+      if (depositCents > 0) {
+        paymentIntent = await fetch(`${paymentsBaseUrl}/intents`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            reservationCode: reservation.code,
+            hotelId: input.hotelId,
+            amountCents: depositCents,
+            currency: reservation.currency ?? 'EUR'
+          })
+        })
+          .then((r) => (r.ok ? (r.json() as Promise<PaymentIntent>) : null))
+          .catch(() => null);
+      }
+    }
+
     return reply.code(201).send({
       reservationCode: reservation.code,
       status: reservation.status,
       totalCents: reservation.totalCents,
       currency: reservation.currency,
-      discountCents
+      discountCents,
+      depositPct: input.depositPct ?? null,
+      paymentIntent
     });
   });
 
