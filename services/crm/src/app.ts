@@ -5,6 +5,10 @@ import { cast, Db, OutboxPoller, PmsClient, ConflictError, NotFoundError, type O
 
 export const LOYALTY_CENTS_PER_POINT = 1000;
 
+export function renderTemplate(body: string, vars: Record<string, string>): string {
+  return body.replace(/\{\{(\w+)\}\}/g, (_, key: string) => vars[key] ?? '');
+}
+
 export function pointsForCharge(amountCents: number): number {
   return Math.floor(amountCents / LOYALTY_CENTS_PER_POINT);
 }
@@ -270,6 +274,143 @@ export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClien
     ]);
     const row = await db.queryOne('SELECT * FROM loyalty_accounts WHERE id = $1', [account.id]);
     return row;
+  });
+
+  app.post<{ Body: unknown }>('/campaigns', async (request, reply) => {
+    const input = z
+      .object({
+        hotelId: z.string().uuid(),
+        segmentId: z.string().uuid(),
+        name: z.string().min(1),
+        channel: z.enum(['email', 'sms', 'whatsapp']).default('email'),
+        subject: z.string().optional(),
+        body: z.string().min(1)
+      })
+      .parse(request.body);
+    const segment = await db.queryOne('SELECT * FROM segments WHERE id = $1 AND hotel_id = $2', [input.segmentId, input.hotelId]);
+    if (!segment) throw NotFoundError(`segment ${input.segmentId} not found`);
+    const row = await db.queryOne(
+      "INSERT INTO campaigns (id, hotel_id, segment_id, name, channel, subject, body) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *",
+      [randomUUID(), input.hotelId, input.segmentId, input.name, input.channel, input.subject ?? null, input.body]
+    );
+    reply.code(201);
+    return row;
+  });
+
+  app.post<{ Params: { id: string } }>('/campaigns/:id/send', async (request) => {
+    const campaign = await db.queryOne('SELECT * FROM campaigns WHERE id = $1', [request.params.id]);
+    if (!campaign) throw NotFoundError(`campaign ${request.params.id} not found`);
+    if (campaign.status === 'sent') throw ConflictError('campaign already sent');
+    const members = await db.query(
+      `SELECT p.id, p.email, p.first_name AS "firstName", p.last_name AS "lastName"
+       FROM segment_members sm JOIN profiles p ON p.id = sm.profile_id
+       WHERE sm.segment_id = $1 AND p.email IS NOT NULL AND p.anonymized_at IS NULL
+         AND NOT EXISTS (
+           SELECT 1 FROM consents c
+           WHERE c.profile_id = p.id AND c.consent_type = 'marketing' AND c.granted = false
+         )`,
+      [campaign.segment_id]
+    );
+    let sent = 0;
+    for (const member of cast<{ id: string; email: string; firstName: string; lastName: string }>(members)) {
+      const body = renderTemplate(String(campaign.body), {
+        guestFirstName: member.firstName ?? '',
+        guestLastName: member.lastName ?? ''
+      });
+      await db.query(
+        `INSERT INTO campaign_sends (id, campaign_id, profile_id) VALUES ($1, $2, $3)
+         ON CONFLICT (campaign_id, profile_id) DO NOTHING`,
+        [randomUUID(), campaign.id, member.id]
+      );
+      await db.query(
+        `INSERT INTO messages (id, hotel_id, guest_email, channel, template_code, body, status, trigger_source)
+         VALUES ($1, $2, $3, $4, $5, $6, 'sent', $7)`,
+        [randomUUID(), campaign.hotel_id, member.email, campaign.channel, `campaign:${campaign.name}`, body, `campaign:${campaign.id}`]
+      );
+      sent += 1;
+    }
+    const row = await db.queryOne("UPDATE campaigns SET status = 'sent', sent_at = now() WHERE id = $1 RETURNING *", [campaign.id]);
+    return { campaign: row, recipients: sent };
+  });
+
+  app.get<{ Params: { hotelId: string } }>('/hotels/:hotelId/campaigns', async (request) => {
+    return cast(
+      await db.query('SELECT * FROM campaigns WHERE hotel_id = $1 ORDER BY created_at DESC LIMIT 100', [request.params.hotelId])
+    );
+  });
+
+  app.get<{ Params: { id: string } }>('/campaigns/:id', async (request) => {
+    const campaign = await db.queryOne('SELECT * FROM campaigns WHERE id = $1', [request.params.id]);
+    if (!campaign) throw NotFoundError(`campaign ${request.params.id} not found`);
+    const sends = await db.queryOne<{ count: string }>('SELECT COUNT(*) AS count FROM campaign_sends WHERE campaign_id = $1', [
+      campaign.id
+    ]);
+    return { ...campaign, recipients: Number(sends?.count ?? 0) };
+  });
+
+  app.post<{ Body: unknown }>('/surveys/nps', async (request, reply) => {
+    const input = z
+      .object({
+        hotelId: z.string().uuid(),
+        reservationCode: z.string().min(1).optional(),
+        score: z.coerce.number().int().min(0).max(10),
+        comment: z.string().optional()
+      })
+      .parse(request.body);
+    const profile = input.reservationCode
+      ? await db.queryOne(
+          `SELECT p.id FROM profiles p
+           JOIN reservations r ON r.hotel_id = p.hotel_id
+           JOIN guests g ON g.id = r.guest_id
+           WHERE r.code = $1 AND p.pms_guest_id = g.id`,
+          [input.reservationCode]
+        )
+      : null;
+    const id = randomUUID();
+    await db.query(
+      'INSERT INTO nps_surveys (id, hotel_id, reservation_code, profile_id, score, comment) VALUES ($1, $2, $3, $4, $5, $6)',
+      [id, input.hotelId, input.reservationCode ?? null, profile?.id ?? null, input.score, input.comment ?? null]
+    );
+    reply.code(201);
+    return { id, profileId: profile?.id ?? null };
+  });
+
+  app.get<{ Params: { hotelId: string } }>('/hotels/:hotelId/nps', async (request) => {
+    const rows = await db.query('SELECT score FROM nps_surveys WHERE hotel_id = $1', [request.params.hotelId]);
+    const scores = cast<{ score: number }>(rows).map((r) => Number(r.score));
+    const total = scores.length;
+    if (total === 0) return { hotelId: request.params.hotelId, responses: 0, nps: null, promotersPct: null, passivesPct: null, detractorsPct: null };
+    const promoters = scores.filter((s) => s >= 9).length;
+    const detractors = scores.filter((s) => s <= 6).length;
+    const nps = Math.round(((promoters - detractors) / total) * 1000) / 10;
+    return {
+      hotelId: request.params.hotelId,
+      responses: total,
+      nps,
+      promotersPct: Math.round((promoters / total) * 10000) / 100,
+      passivesPct: Math.round(((total - promoters - detractors) / total) * 10000) / 100,
+      detractorsPct: Math.round((detractors / total) * 10000) / 100
+    };
+  });
+
+  app.get<{ Querystring: unknown }>('/loyalty/consolidated', async (request) => {
+    const input = z.object({ email: z.string().email() }).parse(request.query);
+    const accounts = await db.query(
+      `SELECT a.id, a.hotel_id AS "hotelId", h.name AS "hotelName", a.points, p.id AS "profileId",
+              p.first_name AS "firstName", p.last_name AS "lastName", p.vip
+       FROM loyalty_accounts a
+       JOIN profiles p ON p.id = a.profile_id
+       JOIN hotels h ON h.id = a.hotel_id
+       WHERE LOWER(p.email) = LOWER($1) AND p.anonymized_at IS NULL
+       ORDER BY a.points DESC`,
+      [input.email]
+    );
+    const list = cast<{ points: number }>(accounts);
+    return {
+      email: input.email,
+      totalPoints: list.reduce((acc, a) => acc + Number(a.points), 0),
+      accounts
+    };
   });
 
   app.post<{ Params: { id: string }; Body: unknown }>('/profiles/:id/consents', async (request, reply) => {

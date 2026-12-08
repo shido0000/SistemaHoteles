@@ -156,6 +156,29 @@ export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClien
     );
   });
 
+  app.post<{ Params: { hotelId: string } }>('/hotels/:hotelId/preventive-plans/run', async (request) => {
+    const due = cast<{ id: string; asset: string; title: string; every_days: number; next_due_at: string }>(
+      await db.query('SELECT * FROM preventive_plans WHERE hotel_id = $1 AND next_due_at <= CURRENT_DATE ORDER BY next_due_at', [
+        request.params.hotelId
+      ])
+    );
+    const created: Array<Record<string, unknown>> = [];
+    for (const plan of due) {
+      const id = randomUUID();
+      const row = await db.queryOne(
+        `INSERT INTO work_orders (id, hotel_id, area, title, description, priority)
+         VALUES ($1, $2, $3, $4, $5, 'normal') RETURNING *`,
+        [id, request.params.hotelId, plan.asset, `Preventivo: ${plan.title}`, `Generado por plan ${plan.id}`]
+      );
+      if (row) created.push(row);
+      await db.query(
+        'UPDATE preventive_plans SET next_due_at = CURRENT_DATE + ($2 || \' days\')::interval WHERE id = $1',
+        [plan.id, plan.every_days]
+      );
+    }
+    return { workOrdersCreated: created.length, workOrders: created, plansRescheduled: due.length };
+  });
+
   poller.start();
 }
 

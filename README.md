@@ -149,7 +149,21 @@ node scripts/smoke-phase3.js  # housekeeping + F&B + spa/MICE
 node scripts/smoke-phase4.js  # CRM + mensajería + check-in digital
 node scripts/smoke-phase5-6.js# finanzas/RRHH/BI + hub + infra
 node scripts/smoke-platform.js# gateway + dw + forecast + backoff + alertas BI
+node scripts/smoke-buyer.js   # onboarding + facturación + folio + cadena + CRM + chat + upsells
 ```
+
+## Demo en 10 minutos (modo comprador)
+
+```bash
+# 1. Arranca la plataforma (docker compose up -d o el arranque local de services/*)
+# 2. Crea dos hoteles con habitaciones, tarifas, huéspedes, reservas, upsells, P&L y plantillas:
+node scripts/seed-demo.js http://localhost:3017 admin@demo.es demo1234
+# 3. Entra en apps/admin (npm run dev -w @sistema/admin-app) con admin@demo.es / demo1234
+```
+
+Con los datos demo puedes probar el alta de hotel (Onboarding), facturas con serie/rectificativas
+(imprimir en PDF desde Facturas), folio con depósitos, panel de Cadena multi-hotel, campañas CRM,
+NPS, chat huésped-recepción y upsells desde la app de huésped.
 
 ## Roadmap — fases implementadas
 
@@ -162,6 +176,9 @@ node scripts/smoke-platform.js# gateway + dw + forecast + backoff + alertas BI
 7.5 ✅ Traspaso entre hoteles: `POST /reservations/:code/transfer` mueve huésped y reserva a un hotel hermano (valida disponibilidad, mapea la categoría de habitación por código, re-precia con las tarifas destino, traslada el folio) con **consentimiento RGPD obligatorio** (`rgpdConsent`), base legal registrada y auditoría en `reservation_transfers`; el loyalty sigue al huésped y el evento `reservation.transferred` notifica a CRM/mensajería.
 7.6 ✅ Buscador de clientes entre hoteles: `GET /guests/search?q=` (nombre/email/teléfono, con hotel de origen) y en Recepción: búsqueda global, y traspaso de reserva a hotel hermano con checkbox de consentimiento RGPD.
 8. ✅ Fase 7 — Plataforma y producto: API Gateway (JWT/roles/auditoría RGPD, CORS, rate-limit), apps admin (con página de Ingresos: forecast/compset/pickup)/widget/huésped, Swagger por servicio, Prometheus + Grafana + pino + `x-request-id`, caché de cotizaciones, bus de eventos opcional (RabbitMQ) + backoff en webhooks, forecast de demanda + restricciones + overbooking, data warehouse + dashboards ESG, RGPD activo (consentimientos/export/anonimización), tests de integración y de contrato
+9. ✅ Ronda 1 comprador: onboarding wizard (`POST /onboarding` genera hotel + tipos + habitaciones + tarifas BAR en una transacción), seed de demo (`scripts/seed-demo.js`), facturación legal española con **series correlativas** (`F-2025-000001`), **rectificativas** negativas con huella encadenada y vista imprimible HTML (`/invoices/:id/print`), importador CSV de clientes y reservas desde otros PMS (con dedupe por email y validación de disponibilidad), i18n ES/EN + CSS responsive móvil en admin, y docs de [seguridad](docs/security.md), [backups/DR](docs/backup-dr.md), [SLA/soporte](docs/sla-support.md) y [pricing](docs/pricing.md).
+10. ✅ Ronda 2: depósitos y prepagos (`POST /deposits` cobra con PSP mock, registra el pago en el folio, permite devoluciones parciales; balance en `GET /reservations/:code/folio`), BI consolidado de cadena (`GET /chain/kpis` con comparativa por hotel), chat huésped–recepción (`/reservations/:code/chat` en messaging) y upsells con cargo al folio desde la app de huésped (`/hotels/:id/upsells`), campañas CRM por segmento con filtro de consentimiento marketing + encuestas NPS (`/surveys/nps`, `GET /hotels/:id/nps`).
+11. ✅ Ronda 3: mantenimiento preventivo ejecutable (`POST /hotels/:id/preventive-plans/run` genera órdenes de trabajo y reprograma), cliente global de cadena (`parties` + `GET /parties/:id` con estancias de toda la cadena, loyalty consolidado `GET /loyalty/consolidated?email=`), y PWA del panel (manifest + service worker).
 
 ## Pendiente — integraciones reales (bloque 1)
 

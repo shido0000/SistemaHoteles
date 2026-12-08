@@ -36,6 +36,7 @@ jobs:
           npm test -w @sistema/shared
           npm test -w @sistema/service-kit
           npm test -w @sistema/core-pms
+          npm test -w @sistema/finance
           npm test -w @sistema/crm
           npm test -w @sistema/gateway
       - name: Coverage (unit tests)
@@ -100,6 +101,8 @@ jobs:
         env:
           JWT_SECRET: ci-secret
         run: node scripts/smoke-platform.js
+      - name: Smoke buyer (onboarding + facturación + folio + cadena + CRM + chat + upsells)
+        run: node scripts/smoke-buyer.js
       - name: Print service logs on failure
         if: failure()
         run: |

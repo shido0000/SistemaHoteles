@@ -121,6 +121,49 @@ export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClien
     return row;
   });
 
+  app.post<{ Params: { hotelId: string }; Body: unknown }>('/hotels/:hotelId/upsells', async (request, reply) => {
+    const input = z
+      .object({
+        code: z.string().min(1),
+        name: z.string().min(1),
+        description: z.string().optional(),
+        priceCents: z.coerce.number().int().min(1)
+      })
+      .parse(request.body);
+    const id = randomUUID();
+    const row = await db.queryOne(
+      `INSERT INTO upsell_items (id, hotel_id, code, name, description, price_cents)
+       VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
+      [id, request.params.hotelId, input.code, input.name, input.description ?? null, input.priceCents]
+    );
+    reply.code(201);
+    return row;
+  });
+
+  app.get<{ Params: { hotelId: string } }>('/hotels/:hotelId/upsells', async (request) => {
+    return cast(await db.query('SELECT * FROM upsell_items WHERE hotel_id = $1 AND active ORDER BY price_cents', [request.params.hotelId]));
+  });
+
+  app.post<{ Params: { code: string; upsellId: string } }>('/reservations/:code/upsells/:upsellId/order', async (request, reply) => {
+    const upsell = await db.queryOne('SELECT * FROM upsell_items WHERE id = $1 AND active', [request.params.upsellId]);
+    if (!upsell) throw NotFoundError(`upsell ${request.params.upsellId} not found`);
+    const reservation = await pms.request<Record<string, unknown>>('GET', `/reservations/${request.params.code}`);
+    if (String(reservation.hotelId) !== String(upsell.hotel_id)) {
+      throw ConflictError('upsell does not belong to the reservation hotel');
+    }
+    const id = randomUUID();
+    const order = await db.queryOne(
+      'INSERT INTO upsell_orders (id, hotel_id, reservation_code, upsell_id) VALUES ($1, $2, $3, $4) RETURNING *',
+      [id, upsell.hotel_id, request.params.code, upsell.id]
+    );
+    await pms.request('POST', `/reservations/${request.params.code}/charges`, {
+      description: `Upsell: ${String(upsell.name)}`,
+      amountCents: upsell.price_cents
+    });
+    reply.code(201);
+    return { order, chargedCents: upsell.price_cents };
+  });
+
   app.post<{ Body: unknown }>('/ocr/document', async (request) => {
     const input = z.object({ imageBase64: z.string().min(64) }).parse(request.body);
     let recognize: ((image: Buffer) => Promise<{ data: { text: string } }>) | null = null;

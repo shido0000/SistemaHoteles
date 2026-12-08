@@ -112,5 +112,53 @@ export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClien
     );
   });
 
+  app.post<{ Params: { code: string }; Body: unknown }>('/reservations/:code/chat', async (request, reply) => {
+    const input = z
+      .object({
+        body: z.string().min(1).max(2000),
+        direction: z.enum(['guest_to_staff', 'staff_to_guest']).default('guest_to_staff'),
+        author: z.string().optional()
+      })
+      .parse(request.body);
+    const reservation = await pms.request<Record<string, unknown>>('GET', `/reservations/${request.params.code}`);
+    const id = randomUUID();
+    const row = await db.queryOne(
+      `INSERT INTO chat_messages (id, hotel_id, reservation_code, direction, body, author)
+       VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
+      [id, reservation.hotelId, request.params.code, input.direction, input.body, input.author ?? null]
+    );
+    reply.code(201);
+    return row;
+  });
+
+  app.get<{ Params: { code: string } }>('/reservations/:code/chat', async (request) => {
+    return cast(
+      await db.query('SELECT * FROM chat_messages WHERE reservation_code = $1 ORDER BY created_at LIMIT 200', [request.params.code])
+    );
+  });
+
+  app.get<{ Params: { hotelId: string } }>('/hotels/:hotelId/chat/unread', async (request) => {
+    return cast(
+      await db.query(
+        `SELECT c.*, (SELECT COUNT(*) FROM chat_messages c2
+                      WHERE c2.reservation_code = c.reservation_code AND c2.direction = 'guest_to_staff' AND c2.read_by_staff = false) AS unread
+         FROM chat_messages c
+         WHERE c.hotel_id = $1 AND c.created_at IN (
+           SELECT MAX(created_at) FROM chat_messages WHERE hotel_id = $1 GROUP BY reservation_code
+         )
+         ORDER BY c.created_at DESC LIMIT 100`,
+        [request.params.hotelId]
+      )
+    );
+  });
+
+  app.post<{ Params: { code: string } }>('/reservations/:code/chat/read', async (request) => {
+    await db.query(
+      "UPDATE chat_messages SET read_by_staff = true WHERE reservation_code = $1 AND direction = 'guest_to_staff'",
+      [request.params.code]
+    );
+    return { ok: true };
+  });
+
   poller.start();
 }

@@ -3,6 +3,7 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { ConflictError, NotFoundError, ValidationError } from '@sistema/shared';
 import type { Db, QueryRow } from '../db';
+import { linkParty } from './onboarding';
 
 const currency = z.string().length(3).default('EUR');
 
@@ -122,12 +123,13 @@ export async function registerCatalogRoutes(app: FastifyInstance, db: Db): Promi
   app.post<{ Params: { hotelId: string }; Body: unknown }>('/hotels/:hotelId/guests', async (request, reply) => {
     await requireHotel(db, request.params.hotelId);
     const input = guestInput.parse(request.body);
-    const row = await db.queryOne(
+    const guest = await db.queryOne(
       'INSERT INTO guests (id, hotel_id, email, first_name, last_name, phone, language) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *',
       [randomUUID(), request.params.hotelId, input.email ?? null, input.firstName, input.lastName, input.phone ?? null, input.language]
     );
+    if (guest) await linkParty(db, guest.id as string, guest);
     reply.code(201);
-    return row;
+    return guest;
   });
 
   app.get<{ Params: { hotelId: string } }>('/hotels/:hotelId/guests', async (request) => {
