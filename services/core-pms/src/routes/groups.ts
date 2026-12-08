@@ -304,6 +304,60 @@ export function registerGroupRoutes(app: FastifyInstance, db: Db): void {
     return { reservationCode: String(reservation.code), totalCents: quote.subtotalCents, currency: quote.currency };
   });
 
+  app.get<{ Params: { hotelId: string } }>('/hotels/:hotelId/waitlist/matches', async (request) => {
+    const rows = await db.query(
+      `SELECT w.*, rt.code AS room_type_code, rt.total_rooms
+       FROM waitlist w LEFT JOIN room_types rt ON rt.id = w.room_type_id
+       WHERE w.hotel_id = $1 AND w.status = 'waiting'
+       ORDER BY w.created_at`,
+      [request.params.hotelId]
+    );
+    const entries = cast<QueryRow>(rows);
+    const matches = [];
+    for (const entry of entries) {
+      const checkIn = new Date(entry.check_in as string).toISOString().slice(0, 10);
+      const checkOut = new Date(entry.check_out as string).toISOString().slice(0, 10);
+      const roomTypeId = entry.room_type_id ? String(entry.room_type_id) : null;
+      let capacity: number;
+      let sold: number;
+      if (roomTypeId) {
+        capacity = Number(entry.total_rooms ?? 0);
+        const soldRow = await db.queryOne<{ count: string }>(
+          `SELECT COUNT(*) AS count FROM reservations
+           WHERE hotel_id = $1 AND room_type_id = $2 AND status IN ('confirmed','checked_in','checked_out')
+           AND check_in < $4::date AND check_out > $3::date`,
+          [entry.hotel_id, roomTypeId, checkIn, checkOut]
+        );
+        sold = Number(soldRow?.count ?? 0);
+      } else {
+        const capRow = await db.queryOne<{ total: string }>(
+          'SELECT COALESCE(SUM(total_rooms), 0) AS total FROM room_types WHERE hotel_id = $1',
+          [entry.hotel_id]
+        );
+        capacity = Number(capRow?.total ?? 0);
+        const soldRow = await db.queryOne<{ count: string }>(
+          `SELECT COUNT(*) AS count FROM reservations
+           WHERE hotel_id = $1 AND status IN ('confirmed','checked_in','checked_out')
+           AND check_in < $3::date AND check_out > $2::date`,
+          [entry.hotel_id, checkIn, checkOut]
+        );
+        sold = Number(soldRow?.count ?? 0);
+      }
+      matches.push({
+        id: String(entry.id),
+        guestEmail: String(entry.guest_email),
+        guestName: String(entry.guest_name),
+        checkIn,
+        checkOut,
+        roomTypeId,
+        roomTypeCode: entry.room_type_code ? String(entry.room_type_code) : null,
+        roomsAvailable: Math.max(0, capacity - sold),
+        available: capacity - sold >= 1
+      });
+    }
+    return { hotelId: request.params.hotelId, waiting: matches.length, matchable: matches.filter((m) => m.available).length, matches };
+  });
+
   app.post<{ Params: { id: string } }>('/waitlist/:id/cancel', async (request) => {
     const entry = await db.queryOne<QueryRow>('SELECT * FROM waitlist WHERE id = $1', [request.params.id]);
     if (!entry) throw NotFoundError(`waitlist entry ${request.params.id} not found`);

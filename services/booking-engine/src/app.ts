@@ -71,6 +71,8 @@ interface RatePlanRow {
   code: string;
   name: string;
   base_price_cents: number;
+  min_stay?: number | null;
+  closed_to_arrival?: boolean | null;
 }
 
 interface RoomTypeAvailability {
@@ -78,6 +80,43 @@ interface RoomTypeAvailability {
   code: string;
   totalRooms: number;
   nights: Array<{ date: string; available: number }>;
+}
+
+interface RestrictionRow {
+  roomTypeId: string | null;
+  fromDate: string;
+  toDate: string;
+  minStay: number | null;
+  closedToArrival: boolean;
+  closedToDeparture: boolean;
+}
+
+function findRestrictionViolation(
+  rows: RestrictionRow[],
+  roomTypeId: string,
+  arrival: string,
+  departure: string,
+  nights: number,
+  planMinStay: number | null,
+  planClosedToArrival: boolean
+): { code: string; minStay: number | null } | null {
+  const applicable = rows.filter((r) => !r.roomTypeId || r.roomTypeId === roomTypeId);
+  const covers = (r: RestrictionRow, date: string) => r.fromDate <= date && date <= r.toDate;
+  if (planClosedToArrival || applicable.some((r) => r.closedToArrival && covers(r, arrival))) {
+    return { code: 'closed_to_arrival', minStay: null };
+  }
+  if (applicable.some((r) => r.closedToDeparture && covers(r, departure))) {
+    return { code: 'closed_to_departure', minStay: null };
+  }
+  const minStays = [
+    ...(planMinStay && planMinStay > 1 ? [planMinStay] : []),
+    ...applicable.filter((r) => covers(r, arrival) && r.minStay !== null).map((r) => r.minStay as number)
+  ];
+  const required = minStays.length > 0 ? Math.max(...minStays) : 0;
+  if (required > nights) {
+    return { code: 'min_stay', minStay: required };
+  }
+  return null;
 }
 
 export function buildApp(pms: PmsClient, db?: Db, cache: Cache = new MemoryCache()): FastifyInstance {
@@ -93,12 +132,13 @@ export function buildApp(pms: PmsClient, db?: Db, cache: Cache = new MemoryCache
       30,
       async () => {
         const hotel = (await pms.hotel(query.hotelId)) as { currency?: string };
-        const [availability, ratePlans, rateCalendar] = await Promise.all([
+        const [availability, ratePlans, rateCalendar, restrictionRows] = await Promise.all([
           pms.availability(query.hotelId, query.from, query.to),
           pms.ratePlans(query.hotelId),
-          pms.rateCalendar(query.hotelId, query.from, query.to).catch(() => [])
+          pms.rateCalendar(query.hotelId, query.from, query.to).catch(() => []),
+          pms.restrictions(query.hotelId, query.from, query.to).catch(() => [])
         ]);
-        return { hotel, availability, ratePlans, rateCalendar };
+        return { hotel, availability, ratePlans, rateCalendar, restrictions: restrictionRows };
       }
     );
     const hotel = payload.hotel as { currency?: string };
@@ -119,11 +159,22 @@ export function buildApp(pms: PmsClient, db?: Db, cache: Cache = new MemoryCache
       ? await findValidPromo(db, query.hotelId, query.promoCode, query.from).catch(() => null)
       : null;
 
+    const restrictions = (payload.restrictions ?? []) as unknown as RestrictionRow[];
+
     const quotes = roomTypes
       .filter((rt) => !query.roomTypeId || rt.id === query.roomTypeId)
       .map((rt) => {
         const plan = plans.find((p) => p.room_type_id === rt.id);
-        const bookable = rt.nights.every((n) => n.available > 0) && Boolean(plan);
+        const violation = findRestrictionViolation(
+          restrictions,
+          rt.id,
+          query.from,
+          query.to,
+          stayNights.length,
+          plan?.min_stay ? Number(plan.min_stay) : null,
+          Boolean(plan?.closed_to_arrival)
+        );
+        const bookable = rt.nights.every((n) => n.available > 0) && Boolean(plan) && !violation;
         const byDate = calendarByType.get(rt.id);
         let quote = plan
           ? quoteStay(plan.base_price_cents, query.from, query.to, hotel.currency ?? 'EUR')
@@ -140,6 +191,7 @@ export function buildApp(pms: PmsClient, db?: Db, cache: Cache = new MemoryCache
           roomTypeId: rt.id,
           roomTypeCode: rt.code,
           bookable,
+          restriction: violation,
           ratePlanId: plan?.id ?? null,
           ratePlanCode: plan?.code ?? null,
           promoApplied: quote && promo ? { code: promo.code, pctOff: promo.pct_off ?? null, centsOff: promo.cents_off ?? null } : null,

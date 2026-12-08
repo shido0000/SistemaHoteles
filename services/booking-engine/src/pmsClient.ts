@@ -51,6 +51,20 @@ export class PmsClient {
     return this.request<Record<string, unknown>>('GET', `/hotels/${hotelId}/availability?from=${from}&to=${to}`);
   }
 
+  restrictions(hotelId: string, from: string, to: string) {
+    return this.request<
+      Array<{
+        id: string;
+        roomTypeId: string | null;
+        fromDate: string;
+        toDate: string;
+        minStay: number | null;
+        closedToArrival: boolean;
+        closedToDeparture: boolean;
+      }>
+    >('GET', `/hotels/${hotelId}/restrictions?from=${from}&to=${to}`);
+  }
+
   createReservation(hotelId: string, body: Record<string, unknown>) {
     return this.request<Record<string, unknown>>('POST', `/hotels/${hotelId}/reservations`, body);
   }
