@@ -273,6 +273,172 @@ export function buildApp(pms: PmsClient, db: Db): FastifyInstance {
     return { imported: created.length, created, skipped };
   });
 
+  app.post<{ Params: { channelId: string }; Body: unknown }>('/channels/:channelId/push-rates', async (request, reply) => {
+    const channel = await requireChannel(request.params.channelId);
+    const input = z
+      .object({
+        hotelId: z.string().uuid(),
+        roomTypeCode: z.string().min(1),
+        lines: z
+          .array(z.object({ date: isoDate, priceCents: z.coerce.number().int().min(0) }))
+          .min(1)
+          .max(365)
+      })
+      .parse(request.body);
+    const pct = Number(channel.commission_pct);
+    const sellFactor = 100 / Math.max(100 - pct, 1);
+    for (const line of input.lines) {
+      const sellPrice = Math.round(line.priceCents * sellFactor);
+      await db.query(
+        `INSERT INTO channel_rate_pushes (id, channel_id, hotel_id, room_type_code, stay_date, price_cents, sell_price_cents)
+         VALUES ($1, $2, $3, $4, $5::date, $6, $7)
+         ON CONFLICT (channel_id, room_type_code, stay_date)
+         DO UPDATE SET price_cents = EXCLUDED.price_cents, sell_price_cents = EXCLUDED.sell_price_cents, pushed_at = now()`,
+        [randomUUID(), channel.id, input.hotelId, input.roomTypeCode, line.date, line.priceCents, sellPrice]
+      );
+    }
+    reply.code(201);
+    return {
+      pushed: input.lines.length,
+      commissionPct: pct,
+      sample: input.lines.length
+        ? {
+            date: input.lines[0].date,
+            priceCents: input.lines[0].priceCents,
+            sellPriceCents: Math.round(input.lines[0].priceCents * sellFactor)
+          }
+        : null
+    };
+  });
+
+  app.get<{ Params: { channelId: string }; Querystring: unknown }>('/channels/:channelId/rate-pushes', async (request) => {
+    const channel = await requireChannel(request.params.channelId);
+    const query = z
+      .object({ from: isoDate.optional(), to: isoDate.optional(), roomTypeCode: z.string().optional() })
+      .parse(request.query ?? {});
+    return cast(
+      await db.query(
+        `SELECT stay_date::text AS date, room_type_code AS "roomTypeCode", price_cents AS "priceCents",
+                sell_price_cents AS "sellPriceCents", pushed_at AS "pushedAt"
+         FROM channel_rate_pushes
+         WHERE channel_id = $1
+           AND ($2::date IS NULL OR stay_date >= $2::date)
+           AND ($3::date IS NULL OR stay_date <= $3::date)
+           AND ($4::text IS NULL OR room_type_code = $4)
+         ORDER BY stay_date, room_type_code`,
+        [channel.id, query.from ?? null, query.to ?? null, query.roomTypeCode ?? null]
+      )
+    );
+  });
+
+  app.post<{ Params: { channelId: string }; Body: unknown }>('/channels/:channelId/stop-sell', async (request, reply) => {
+    const channel = await requireChannel(request.params.channelId);
+    const input = z
+      .object({
+        roomTypeCode: z.string().min(1).default('*'),
+        fromDate: isoDate,
+        toDate: isoDate,
+        action: z.enum(['close', 'open']).default('close')
+      })
+      .refine((v) => v.toDate >= v.fromDate, { message: 'toDate must be on or after fromDate' })
+      .parse(request.body);
+    if (input.action === 'close') {
+      await db.query(
+        `INSERT INTO channel_stop_sell (id, channel_id, room_type_code, from_date, to_date)
+         VALUES ($1, $2, $3, $4::date, $5::date)`,
+        [randomUUID(), channel.id, input.roomTypeCode, input.fromDate, input.toDate]
+      );
+    } else {
+      await db.query(
+        `UPDATE channel_stop_sell SET active = false
+         WHERE channel_id = $1 AND room_type_code = $2 AND active
+           AND from_date <= $4::date AND to_date >= $3::date`,
+        [channel.id, input.roomTypeCode, input.fromDate, input.toDate]
+      );
+    }
+    reply.code(201);
+    return { channel: channel.ota, action: input.action, fromDate: input.fromDate, toDate: input.toDate, roomTypeCode: input.roomTypeCode };
+  });
+
+  app.get<{ Params: { channelId: string }; Querystring: unknown }>('/channels/:channelId/stop-sell', async (request) => {
+    const channel = await requireChannel(request.params.channelId);
+    const query = z
+      .object({ from: isoDate.optional(), to: isoDate.optional() })
+      .parse(request.query ?? {});
+    return cast(
+      await db.query(
+        `SELECT id, room_type_code AS "roomTypeCode", from_date::text AS "fromDate", to_date::text AS "toDate", active
+         FROM channel_stop_sell
+         WHERE channel_id = $1
+           AND ($2::date IS NULL OR to_date >= $2::date)
+           AND ($3::date IS NULL OR from_date <= $3::date)
+         ORDER BY from_date`,
+        [channel.id, query.from ?? null, query.to ?? null]
+      )
+    );
+  });
+
+  app.get<{ Querystring: unknown }>('/parity', async (request) => {
+    const query = z
+      .object({ hotelId: z.string().uuid(), from: isoDate, to: isoDate, roomTypeCode: z.string().optional() })
+      .refine((v) => v.to > v.from, { message: 'to must be after from' })
+      .parse(request.query);
+    const listings = cast<{ channel_id: string }>(
+      await db.query('SELECT * FROM listings WHERE hotel_id = $1', [query.hotelId])
+    );
+    const violations: Array<{ channelId: string; channelName: string; date: string; roomTypeCode: string; directPriceCents: number; sellPriceCents: number; diffCents: number }> = [];
+    const checked: number[] = [];
+    for (const listing of listings) {
+      const channel = await requireChannel(listing.channel_id);
+      const pushes = cast<{ stay_date: string; room_type_code: string; sell_price_cents: number }>(
+        await db.query(
+          `SELECT to_char(stay_date, 'YYYY-MM-DD') AS stay_date, room_type_code, sell_price_cents
+           FROM channel_rate_pushes
+           WHERE channel_id = $1 AND hotel_id = $2 AND stay_date >= $3::date AND stay_date < $4::date
+             AND ($5::text IS NULL OR room_type_code = $5)`,
+          [channel.id, query.hotelId, query.from, query.to, query.roomTypeCode ?? null]
+        )
+      );
+      if (pushes.length === 0) continue;
+      let directPrices: Array<{ date: string; priceCents: number | null }> = [];
+      try {
+        const calendar = await pms.request<Array<Record<string, unknown>>>(
+          'GET',
+          `/hotels/${query.hotelId}/rate-calendar?from=${query.from}&to=${query.to}`
+        );
+        directPrices = calendar.map((r) => ({
+          date: String(r.date ?? r.stay_date),
+          priceCents: r.price_cents != null ? Number(r.price_cents) : r.priceCents != null ? Number(r.priceCents) : null
+        }));
+      } catch {
+        directPrices = [];
+      }
+      const directByDate = new Map(directPrices.map((d) => [d.date, d.priceCents]));
+      for (const push of pushes) {
+        const direct = directByDate.get(push.stay_date) ?? null;
+        checked.push(push.sell_price_cents);
+        if (direct !== null && push.sell_price_cents < direct) {
+          violations.push({
+            channelId: channel.id,
+            channelName: channel.name,
+            date: push.stay_date,
+            roomTypeCode: push.room_type_code,
+            directPriceCents: direct,
+            sellPriceCents: push.sell_price_cents,
+            diffCents: push.sell_price_cents - direct
+          });
+        }
+      }
+    }
+    return {
+      hotelId: query.hotelId,
+      from: query.from,
+      to: query.to,
+      ratesChecked: checked.length,
+      violations: violations.sort((a, b) => a.diffCents - b.diffCents)
+    };
+  });
+
   app.post<{ Params: { channelId: string }; Body: unknown }>('/channels/:channelId/push-availability', async (request, reply) => {
     const channel = await requireChannel(request.params.channelId);
     const input = z
@@ -294,14 +460,26 @@ export function buildApp(pms: PmsClient, db: Db): FastifyInstance {
           .min(1)
       })
       .parse(request.body);
+    const stopSellRows = cast<{ from_date: string; to_date: string }>(
+      await db.query(
+        `SELECT from_date::text AS from_date, to_date::text AS to_date
+         FROM channel_stop_sell
+         WHERE channel_id = $1 AND active AND room_type_code IN ($2, '*')`,
+        [channel.id, input.roomTypeCode]
+      )
+    );
+    const covered = (date: string): boolean =>
+      stopSellRows.some((r) => date >= r.from_date && date <= r.to_date);
+    const closedByStopSell = input.days.filter((d) => covered(d.date)).map((d) => d.date);
+    const effectiveDays = input.days.map((d) => (covered(d.date) ? { ...d, available: 0, closed: true } : d));
     const xml = buildBookingXml(
       input.hotelCode,
       input.roomTypeCode,
-      input.days.map((d) => ({ ...d, roomTypeId: input.roomTypeId }))
+      effectiveDays.map((d) => ({ ...d, roomTypeId: input.roomTypeId }))
     );
     const endpoint = process.env.BOOKING_XML_ENDPOINT;
     if (!endpoint) {
-      return { mode: 'mock', channel: channel.ota, days: input.days.length, xmlBytes: Buffer.byteLength(xml) };
+      return { mode: 'mock', channel: channel.ota, days: input.days.length, closedByStopSell, xmlBytes: Buffer.byteLength(xml) };
     }
     const res = await fetch(endpoint, {
       method: 'POST',

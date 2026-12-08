@@ -36,6 +36,18 @@ interface CorporateAccount {
   buckets: { current: number; d31_60: number; d61_90: number; d90_plus: number };
 }
 
+interface ParityReport {
+  ratesChecked: number;
+  violations: Array<{
+    channelId: string;
+    channelName: string;
+    date: string;
+    roomTypeCode: string;
+    directPriceCents: number;
+    sellPriceCents: number;
+  }>;
+}
+
 export function Comercial({ hotelId }: { hotelId: string }) {
   const [promos, setPromos] = useState<Promo[]>([]);
   const [waitlist, setWaitlist] = useState<WaitlistEntry[]>([]);
@@ -50,6 +62,16 @@ export function Comercial({ hotelId }: { hotelId: string }) {
   const [corpLimit, setCorpLimit] = useState('');
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [parity, setParity] = useState<ParityReport | null>(null);
+
+  useEffect(() => {
+    if (!hotelId) return;
+    const from = new Date().toISOString().slice(0, 10);
+    const to = new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10);
+    api<ParityReport>(`/channel-manager/parity?hotelId=${hotelId}&from=${from}&to=${to}`)
+      .then(setParity)
+      .catch(() => setParity(null));
+  }, [hotelId]);
 
   const load = useCallback(async () => {
     if (!hotelId) return;
@@ -270,6 +292,42 @@ export function Comercial({ hotelId }: { hotelId: string }) {
         <input type="number" min="1" value={blockRooms} onChange={(e) => setBlockRooms(e.target.value)} required />
         <button type="submit">{t('create')}</button>
       </form>
+
+      {parity && (
+        <>
+          <h3>{t('paridad')}</h3>
+          <p className="muted">
+            {t('tarifasComparadas')}: {parity.ratesChecked}
+          </p>
+          <table>
+            <thead>
+              <tr>
+                <th>{t('canal')}</th>
+                <th>{t('fecha')}</th>
+                <th>{t('tipo')}</th>
+                <th>{t('precioDirecto')}</th>
+                <th>{t('precioOta')}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {parity.violations.length === 0 && (
+                <tr>
+                  <td colSpan={5}>{t('sinInfracciones')}</td>
+                </tr>
+              )}
+              {parity.violations.map((v, i) => (
+                <tr key={i}>
+                  <td>{v.channelName}</td>
+                  <td>{v.date}</td>
+                  <td>{v.roomTypeCode}</td>
+                  <td>{(v.directPriceCents / 100).toFixed(2)} €</td>
+                  <td>{(v.sellPriceCents / 100).toFixed(2)} €</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </>
+      )}
     </section>
   );
 }

@@ -100,6 +100,12 @@ const DICT: Record<Lang, Record<string, string>> = {
     desdePrecio: 'Desde',
     sinResultados: 'Sin resultados',
     tipo: 'Tipo',
+    paridad: 'Paridad de tarifas',
+    tarifasComparadas: 'Tarifas comparadas',
+    canal: 'Canal',
+    precioDirecto: 'Precio directo',
+    precioOta: 'Precio OTA',
+    sinInfracciones: 'Sin infracciones de paridad',
   },
   en: {
     login: 'Sign in',
@@ -200,6 +206,12 @@ const DICT: Record<Lang, Record<string, string>> = {
     desdePrecio: 'From',
     sinResultados: 'No results',
     tipo: 'Type',
+    paridad: 'Rate parity',
+    tarifasComparadas: 'Rates compared',
+    canal: 'Channel',
+    precioDirecto: 'Direct price',
+    precioOta: 'OTA price',
+    sinInfracciones: 'No parity violations',
   }
 };
 
