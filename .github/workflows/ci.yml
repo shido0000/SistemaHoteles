@@ -114,6 +114,8 @@ jobs:
         run: node scripts/smoke-d.js
       - name: Smoke Ronda E (cuentas corporativas + master folio + AR aging + auto-release + compras)
         run: node scripts/smoke-e.js
+      - name: Smoke Ronda F (calendario tarifario + room move + peticiones + objetos perdidos + cierre de caja Z)
+        run: node scripts/smoke-f.js
       - name: Print service logs on failure
         if: failure()
         run: |

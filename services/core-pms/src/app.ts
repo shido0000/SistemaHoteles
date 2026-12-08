@@ -9,6 +9,7 @@ import { registerNightAuditRoutes } from './routes/nightaudit';
 import { registerPlanningRoutes } from './routes/planning';
 import { registerGroupRoutes } from './routes/groups';
 import { registerCorporateRoutes } from './routes/corporate';
+import { registerFrontOfficeRoutes } from './routes/frontoffice';
 
 export function buildApp(db: Db, options: { apiKey?: string } = {}): FastifyInstance {
   const app = Fastify({ logger: false });
@@ -51,6 +52,7 @@ export function buildApp(db: Db, options: { apiKey?: string } = {}): FastifyInst
   registerPlanningRoutes(app, db);
   registerGroupRoutes(app, db);
   registerCorporateRoutes(app, db);
+  registerFrontOfficeRoutes(app, db);
 
   return app;
 }

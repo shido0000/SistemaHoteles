@@ -148,6 +148,19 @@ export async function registerReservationRoutes(app: FastifyInstance, db: Db): P
     const quote = quoteStay(ratePlan.base_price_cents as number, input.checkIn, input.checkOut, 'EUR');
 
     let totalCents = quote.subtotalCents;
+    const calendarRows = await db.query(
+      `SELECT date, price_cents FROM rate_calendar
+       WHERE room_type_id = $1 AND date >= $2::date AND date < $3::date`,
+      [input.roomTypeId, input.checkIn, input.checkOut]
+    );
+    if (calendarRows.length > 0) {
+      const calendarPrices = new Map<string, number>(
+        cast<{ date: unknown; price_cents: number }>(calendarRows).map((r) => [isoDay(r.date), Number(r.price_cents)])
+      );
+      const nights = nightsBetween(input.checkIn, input.checkOut);
+      const nightlyTotal = nights.reduce((acc, night) => acc + (calendarPrices.get(night) ?? (ratePlan.base_price_cents as number)), 0);
+      totalCents = nightlyTotal;
+    }
     if (input.corporateAccountId) {
       const account = await assertCorporateAccount(db, request.params.hotelId, input.corporateAccountId);
       totalCents = Math.round((totalCents * (100 - Number(account.discount_pct))) / 100);

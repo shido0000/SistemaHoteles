@@ -40,6 +40,13 @@ export class PmsClient {
     return this.request<Array<Record<string, unknown>>>('GET', `/hotels/${hotelId}/rate-plans`);
   }
 
+  rateCalendar(hotelId: string, from: string, to: string) {
+    return this.request<Array<{ roomTypeId: string; date: string; priceCents: number }>>(
+      'GET',
+      `/hotels/${hotelId}/rate-calendar?from=${from}&to=${to}`
+    );
+  }
+
   availability(hotelId: string, from: string, to: string) {
     return this.request<Record<string, unknown>>('GET', `/hotels/${hotelId}/availability?from=${from}&to=${to}`);
   }
