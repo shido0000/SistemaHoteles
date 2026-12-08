@@ -30,9 +30,44 @@ function euros(cents: number | null): string {
   return `${(cents / 100).toFixed(2)} €`;
 }
 
+interface ChainAvailabilityHotel {
+  hotelId: string;
+  name: string;
+  city: string | null;
+  bookable: boolean;
+  roomTypes: Array<{
+    id: string;
+    code: string;
+    name: string;
+    maxOccupancy: number;
+    minAvailable: number;
+    fromPriceCents: number | null;
+  }>;
+}
+
 export function Cadena() {
   const [kpis, setKpis] = useState<ChainKpis | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [avFrom, setAvFrom] = useState(() => new Date(Date.now() + 86400000).toISOString().slice(0, 10));
+  const [avTo, setAvTo] = useState(() => new Date(Date.now() + 2 * 86400000).toISOString().slice(0, 10));
+  const [avCity, setAvCity] = useState('');
+  const [avResults, setAvResults] = useState<ChainAvailabilityHotel[] | null>(null);
+  const [avLoading, setAvLoading] = useState(false);
+
+  async function searchAvailability() {
+    setAvLoading(true);
+    try {
+      const params = new URLSearchParams({ from: avFrom, to: avTo });
+      if (avCity.trim()) params.set('city', avCity.trim());
+      const data = await api<{ hotels: ChainAvailabilityHotel[] }>(`/v1/core-pms/chain/availability?${params.toString()}`);
+      setAvResults(data.hotels);
+      setError(null);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setAvLoading(false);
+    }
+  }
 
   useEffect(() => {
     const to = new Date().toISOString().slice(0, 10);
@@ -42,7 +77,7 @@ export function Cadena() {
       .catch((err) => setError((err as Error).message));
   }, []);
 
-  if (error) return <p className="error">{error}</p>;
+  if (error && !kpis) return <p className="error">{error}</p>;
   if (!kpis) return <p className="muted">{t('loading')}</p>;
 
   return (
@@ -91,6 +126,55 @@ export function Cadena() {
           ))}
         </tbody>
       </table>
+      <h3>{t('dispCadena')}</h3>
+      <div className="rt-row">
+        <label>
+          {t('desde')}{' '}
+          <input type="date" value={avFrom} onChange={(e) => setAvFrom(e.target.value)} />
+        </label>{' '}
+        <label>
+          {t('hasta')}{' '}
+          <input type="date" value={avTo} onChange={(e) => setAvTo(e.target.value)} />
+        </label>{' '}
+        <label>
+          {t('city')}{' '}
+          <input value={avCity} onChange={(e) => setAvCity(e.target.value)} placeholder="Barcelona" />
+        </label>{' '}
+        <button onClick={searchAvailability} disabled={avLoading}>
+          {t('buscar')}
+        </button>
+      </div>
+      {avResults && (
+        <table>
+          <thead>
+            <tr>
+              <th>{t('hotel')}</th>
+              <th>{t('city')}</th>
+              <th>{t('tipo')}</th>
+              <th>{t('disponibles')}</th>
+              <th>{t('desdePrecio')}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {avResults.length === 0 && (
+              <tr>
+                <td colSpan={5}>{t('sinResultados')}</td>
+              </tr>
+            )}
+            {avResults.map((h) =>
+              h.roomTypes.map((rt) => (
+                <tr key={`${h.hotelId}-${rt.id}`}>
+                  <td>{h.name}</td>
+                  <td>{h.city ?? '—'}</td>
+                  <td>{rt.name}</td>
+                  <td>{rt.minAvailable}</td>
+                  <td>{euros(rt.fromPriceCents)}</td>
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      )}
     </div>
   );
 }
