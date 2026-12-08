@@ -187,6 +187,9 @@ NPS, chat huésped-recepción y upsells desde la app de huésped.
     - **Distribución**: iCal de Airbnb (export/import con dedupe por UID) y push de disponibilidad Booking.com XML (AVASTAY/AVA).
     - **Cerraduras/BMS**: Salto Space y ASSA ABLOY (credenciales PIN temporales), BMS Zennio/KNX (modos comfort/eco/unoccupied/off).
 
+13. ✅ Rondas A-C: night audit con no-shows y fee (`POST /hotels/:id/night-audit/run`), políticas de cancelación flexible/moderada/estricta con penalización al folio, WhatsApp inbound → chat unificado con unread, roles granulares + 2FA TOTP en el gateway (página Usuarios), bóveda de tarjetas tokenizada, pickup snapshots en el DW, informes programados, i18n ES/EN en app de huésped y widget, promocodes + gift vouchers en el booking engine y firma digital del registro de viajeros.
+14. ✅ Ronda D — comercial y operaciones: **tape chart** (`GET /hotels/:id/tape-chart` rooms × días), **asignación de habitaciones** (`POST /reservations/:code/assign-room` con control de solapes y estados de habitación `POST /rooms/:id/status`), **bloques grupales MICE** con rooming list, cuota, cutoff y release (`/group-blocks`), **lista de espera** pública con conversión a reserva cuando hay disponibilidad (`/waitlist`), promocodes desde el widget, y páginas admin **Comercial** (promos + waitlist + bloques) y **Auditoría** (night audit + informe diario).
+
 ## Pendiente — credenciales de producción
 
 Los conectores del bloque 1 ya hablan los protocolos reales; para el paso a producción solo

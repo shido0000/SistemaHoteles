@@ -22,7 +22,7 @@ const reservationInput = z.object({
   adults: z.coerce.number().int().min(1).default(2),
   children: z.coerce.number().int().min(0).default(0),
   channel: z
-    .enum(['direct', 'booking_com', 'expedia', 'airbnb', 'gds', 'corporate', 'walk_in'])
+    .enum(['direct', 'booking_com', 'expedia', 'airbnb', 'gds', 'corporate', 'walk_in', 'group'])
     .default('direct')
 });
 
@@ -50,7 +50,7 @@ function isoDay(value: unknown): string {
   return String(value).slice(0, 10);
 }
 
-function serializeReservation(row: QueryRow) {
+export function serializeReservation(row: QueryRow) {
   return {
     id: row.id,
     hotelId: row.hotel_id,
@@ -111,7 +111,7 @@ async function assertAvailability(db: Db, hotelId: string, roomTypeId: string, c
   }
 }
 
-async function recordEvent(db: Db, type: string, payload: unknown): Promise<void> {
+export async function recordEvent(db: Db, type: string, payload: unknown): Promise<void> {
   await db.query('INSERT INTO events (type, payload) VALUES ($1, $2)', [type, JSON.stringify(payload)]);
 }
 

@@ -17,7 +17,13 @@
       confirm: 'Confirmar reserva',
       confirmed: '¡Reserva confirmada! Código: ',
       error: 'Error: ',
-      containerMissing: 'SistemaWidget: contenedor '
+      containerMissing: 'SistemaWidget: contenedor ',
+      promoPlaceholder: 'C\u00f3digo promocional',
+      apply: 'Aplicar',
+      waitlistTitle: 'Sin disponibilidad',
+      waitlistCta: 'Ap\u00fantate a la lista de espera',
+      waitlistOk: '\u00a1Apuntado! Te avisaremos si se libera.',
+      waitlistFail: 'No se pudo registrar en la lista de espera'
     },
     en: {
       availability: 'Availability',
@@ -45,6 +51,7 @@
       el.setAttribute(k, attrs[k]);
     });
     (children || []).forEach(function (c) {
+      if (c === null || c === undefined) return;
       el.appendChild(typeof c === 'string' ? document.createTextNode(c) : c);
     });
     return el;
@@ -67,13 +74,26 @@
     container.appendChild(h('p', { class: 'shw-error' }, [t('loadError') + message]));
   }
 
+  var currentData = null;
+
   function renderQuotes(data) {
+    currentData = data;
     container.innerHTML = '';
     container.appendChild(h('h3', {}, [t('availability')]));
+    var promoInput = h('input', { class: 'shw-promo', placeholder: t('promoPlaceholder') });
+    var promoBtn = h('button', { type: 'button' }, [t('apply')]);
+    promoBtn.addEventListener('click', function () {
+      search(promoInput.value.trim() || undefined);
+    });
+    var promoRow = h('div', { class: 'shw-promo-row' }, [promoInput, promoBtn]);
+    container.appendChild(promoRow);
     data.quotes.forEach(function (q) {
       var row = h('div', { class: 'shw-quote' }, [
         h('strong', {}, [q.roomTypeCode]),
         h('span', {}, [q.bookable ? euros(q.quote && q.quote.totalCents) : t('notAvailable')]),
+        !q.bookable
+          ? h('button', { type: 'button', onclick: function () { joinWaitlist(q); } }, [t('waitlistCta')])
+          : null,
         h(
           'button',
           {
@@ -107,6 +127,7 @@
               hotelId: HOTEL_ID,
               roomTypeId: quote.roomTypeId,
               ratePlanId: quote.ratePlanId || undefined,
+              promoCode: currentPromo || undefined,
               checkIn: params.checkIn,
               checkOut: params.checkOut,
               adults: Number(params.adults) || 2,
@@ -131,6 +152,44 @@
 
   var params = {};
   var hotelSelect = null;
+  var currentPromo = null;
+
+  function joinWaitlist(quote) {
+    var firstName = h('input', { placeholder: t('firstName') });
+    var lastName = h('input', { placeholder: t('lastName') });
+    var email = h('input', { type: 'email', placeholder: t('email') });
+    var form = h(
+      'form',
+      {
+        class: 'shw-form',
+        onsubmit: function (e) {
+          e.preventDefault();
+          fetchJson(API_BASE + '/hotels/' + HOTEL_ID + '/waitlist', {
+            method: 'POST',
+            body: JSON.stringify({
+              guestEmail: email.value,
+              guestName: (firstName.value + ' ' + lastName.value).trim(),
+              checkIn: params.checkIn,
+              checkOut: params.checkOut,
+              roomTypeId: quote.roomTypeId
+            })
+          })
+            .then(function () {
+              container.innerHTML = '';
+              container.appendChild(h('p', { class: 'shw-ok' }, [t('waitlistOk')]));
+            })
+            .catch(function () {
+              container.innerHTML = '';
+              container.appendChild(h('p', { class: 'shw-error' }, [t('waitlistFail')]));
+            });
+        }
+      },
+      [firstName, lastName, email, h('button', { type: 'submit' }, [t('confirm')])]
+    );
+    container.innerHTML = '';
+    container.appendChild(h('h3', {}, [t('waitlistTitle')]));
+    container.appendChild(form);
+  }
 
   function loadHotels() {
     return fetchJson(API_BASE + '/core-pms/hotels').then(function (res) {
@@ -156,7 +215,8 @@
     });
   }
 
-  function search() {
+  function search(promoCode) {
+    currentPromo = promoCode || null;
     var today = new Date();
     var checkIn = new Date(today);
     checkIn.setUTCDate(checkIn.getUTCDate() + 1);
@@ -169,7 +229,8 @@
       children: '0'
     };
     fetchJson(
-      API_BASE + '/booking-engine/quote?hotelId=' + HOTEL_ID + '&from=' + params.checkIn + '&to=' + params.checkOut
+      API_BASE + '/booking-engine/quote?hotelId=' + HOTEL_ID + '&from=' + params.checkIn + '&to=' + params.checkOut +
+        (currentPromo ? '&promoCode=' + encodeURIComponent(currentPromo) : '')
     )
       .then(renderQuotes)
       .catch(function (err) {
