@@ -85,6 +85,88 @@ export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClien
     return { id, ...input };
   });
 
+  const budgetLine = z.object({
+    month: z.coerce.number().int().min(1).max(12),
+    department: z.enum(['rooms', 'fnb', 'spa', 'events', 'other', 'undistributed']),
+    revenueCents: z.coerce.number().int().min(0),
+    costCents: z.coerce.number().int().min(0)
+  });
+
+  app.post<{ Params: { hotelId: string }; Body: unknown }>('/hotels/:hotelId/budgets', async (request, reply) => {
+    const input = z
+      .object({ year: z.coerce.number().int().min(2000).max(2100), lines: z.array(budgetLine).min(1).max(200) })
+      .parse(request.body ?? {});
+    for (const line of input.lines) {
+      await db.query(
+        `INSERT INTO budgets (id, hotel_id, year, month, department, revenue_cents, cost_cents)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         ON CONFLICT (hotel_id, year, month, department)
+         DO UPDATE SET revenue_cents = EXCLUDED.revenue_cents, cost_cents = EXCLUDED.cost_cents`,
+        [randomUUID(), request.params.hotelId, input.year, line.month, line.department, line.revenueCents, line.costCents]
+      );
+    }
+    reply.code(201);
+    return { year: input.year, lines: input.lines.length };
+  });
+
+  app.get<{ Params: { hotelId: string }; Querystring: unknown }>('/hotels/:hotelId/budgets', async (request) => {
+    const query = z.object({ year: z.coerce.number().int().min(2000).max(2100) }).parse(request.query ?? {});
+    const rows = await db.query(
+      'SELECT year, month, department, revenue_cents, cost_cents FROM budgets WHERE hotel_id = $1 AND year = $2 ORDER BY month, department',
+      [request.params.hotelId, query.year]
+    );
+    return cast<{ year: number; month: number; department: string; revenue_cents: number; cost_cents: number }>(rows).map((r) => ({
+      year: r.year,
+      month: r.month,
+      department: r.department,
+      revenueCents: r.revenue_cents,
+      costCents: r.cost_cents
+    }));
+  });
+
+  app.get<{ Params: { hotelId: string }; Querystring: unknown }>('/hotels/:hotelId/budget-vs-actual', async (request) => {
+    const query = z.object({ year: z.coerce.number().int().min(2000).max(2100) }).parse(request.query ?? {});
+    const budgetRows = await db.query(
+      'SELECT month, department, revenue_cents, cost_cents FROM budgets WHERE hotel_id = $1 AND year = $2',
+      [request.params.hotelId, query.year]
+    );
+    const actualRows = await db.query(
+      `SELECT EXTRACT(MONTH FROM entry_date)::int AS month, department,
+              SUM(revenue_cents) AS revenue_cents, SUM(cost_cents) AS cost_cents
+       FROM journal_entries
+       WHERE hotel_id = $1 AND EXTRACT(YEAR FROM entry_date)::int = $2
+       GROUP BY 1, 2`,
+      [request.params.hotelId, query.year]
+    );
+    const actual = new Map<string, { revenue: number; cost: number }>();
+    for (const r of cast<{ month: number; department: string; revenue_cents: string; cost_cents: string }>(actualRows)) {
+      actual.set(`${r.month}:${r.department}`, { revenue: Number(r.revenue_cents), cost: Number(r.cost_cents) });
+    }
+    const months = cast<{ month: number; department: string; revenue_cents: number; cost_cents: number }>(budgetRows).map((b) => {
+      const a = actual.get(`${b.month}:${b.department}`) ?? { revenue: 0, cost: 0 };
+      return {
+        month: b.month,
+        department: b.department,
+        budgetRevenueCents: b.revenue_cents,
+        budgetCostCents: b.cost_cents,
+        actualRevenueCents: a.revenue,
+        actualCostCents: a.cost,
+        revenueVarianceCents: a.revenue - b.revenue_cents,
+        costVarianceCents: a.cost - b.cost_cents
+      };
+    });
+    const totals = months.reduce(
+      (acc, m) => ({
+        budgetRevenueCents: acc.budgetRevenueCents + m.budgetRevenueCents,
+        budgetCostCents: acc.budgetCostCents + m.budgetCostCents,
+        actualRevenueCents: acc.actualRevenueCents + m.actualRevenueCents,
+        actualCostCents: acc.actualCostCents + m.actualCostCents
+      }),
+      { budgetRevenueCents: 0, budgetCostCents: 0, actualRevenueCents: 0, actualCostCents: 0 }
+    );
+    return { hotelId: request.params.hotelId, year: query.year, months, totals };
+  });
+
   app.get<{ Params: { hotelId: string }; Querystring: unknown }>('/hotels/:hotelId/pnl', async (request) => {
     const query = z.object({ from: isoDate, to: isoDate }).parse(request.query);
     const rows = await db.query(

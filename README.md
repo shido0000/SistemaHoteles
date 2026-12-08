@@ -194,6 +194,8 @@ NPS, chat huésped-recepción y upsells desde la app de huésped.
 
 16. ✅ Ronda F — operación de recepción y pricing: **calendario tarifario por fecha** (`/hotels/:id/rate-calendar` con días de la semana y upsert por fecha) que precio el widget y las reservas por noche (temporadas y fines de semana), **room move** con trazabilidad y habitaciones (`POST /reservations/:code/room-move`, la habitación anterior queda sucia), **peticiones de huésped** con SLA y eventos (`/reservations/:code/requests`), **objetos perdidos** con custodia, devolución y fecha límite de retención (`/lost-and-found`) y **cierre de caja Z** diario con totales por método, arqueo con desviación y número secuencial (`/hotels/:id/cash-close`). Secciones de peticiones y objetos perdidos en la página admin Recepción.
 
+17. ✅ Ronda G — control de gestión: **presupuestos** por mes y departamento USALI con upsert (`/hotels/:id/budgets`) e informe **presupuesto vs real** con desviaciones desde el diario contable (`/hotels/:id/budget-vs-actual`), **registro de activos** con amortización de compra, garantía, historial de órdenes de trabajo y coste acumulado de mantenimiento (`/hotels/:id/assets`), y **comisiones OTA**: % de comisión por canal, registro de reservas OTA con importe y comisión en el webhook, informe por canal (`/channels/:id/commissions`) y actualización de comisión (`PATCH /channels/:id`). Sección de presupuesto vs real en la página admin Finanzas.
+
 ## Pendiente — credenciales de producción
 
 Los conectores del bloque 1 ya hablan los protocolos reales; para el paso a producción solo
