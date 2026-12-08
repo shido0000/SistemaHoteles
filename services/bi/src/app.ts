@@ -2,7 +2,7 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { adrCents, occupancyPct, revparCents, nightsBetween } from '@sistema/shared';
 import { cachedJson, type Cache } from '@sistema/service-kit';
-import { PmsClient, ValidationError } from '@sistema/service-kit';
+import { NotFoundError, PmsClient, ValidationError } from '@sistema/service-kit';
 
 const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'expected YYYY-MM-DD');
 
@@ -20,12 +20,19 @@ interface ReservationLite {
 const BLOCKING = new Set(['pending', 'confirmed', 'checked_in', 'checked_out']);
 
 export async function registerRoutes(app: FastifyInstance, pms: PmsClient, cache: Cache, revenue?: PmsClient): Promise<void> {
-  app.get<{ Querystring: unknown }>('/chain/kpis', async (request) => {
-    const query = z.object({ from: isoDate, to: isoDate }).parse(request.query);
-    if (query.to <= query.from) throw ValidationError('to must be after from');
-    const nights = nightsBetween(query.from, query.to);
+  async function collectChainMetrics(from: string, to: string) {
+    const nights = nightsBetween(from, to);
     const hotels = await pms.request<Array<{ id: string; name: string; city?: string | null }>>('GET', '/hotels');
-    const perHotel: Array<Record<string, unknown>> = [];
+    const perHotel: Array<{
+      hotelId: string;
+      hotelName: string;
+      occupancyPct: number | null;
+      adrCents: number | null;
+      revparCents: number | null;
+      roomsSold: number;
+      roomsAvailable: number;
+      roomRevenueCents: number;
+    }> = [];
     let roomsAvailable = 0;
     let roomsSold = 0;
     let roomRevenueCents = 0;
@@ -33,12 +40,12 @@ export async function registerRoutes(app: FastifyInstance, pms: PmsClient, cache
     for (const hotel of hotels) {
       const [roomTypes, reservations] = await cachedJson(
         cache,
-        `chain:${hotel.id}:${query.from}:${query.to}`,
+        `chain:${hotel.id}:${from}:${to}`,
         60,
         async () =>
           await Promise.all([
             pms.request<Array<Record<string, unknown>>>('GET', `/hotels/${hotel.id}/room-types`),
-            pms.request<Array<ReservationLite>>('GET', `/hotels/${hotel.id}/reservations?from=${query.from}&to=${query.to}`)
+            pms.request<Array<ReservationLite>>('GET', `/hotels/${hotel.id}/reservations?from=${from}&to=${to}`)
           ])
       );
       const hotelRoomsAvailable = roomTypes.reduce((acc, rt) => acc + Number(rt.total_rooms) * nights.length, 0);
@@ -47,21 +54,21 @@ export async function registerRoutes(app: FastifyInstance, pms: PmsClient, cache
       for (const res of reservations) {
         if (!BLOCKING.has(res.status)) continue;
         const stayNights = nightsBetween(res.checkIn, res.checkOut);
-        const overlap = stayNights.filter((n) => n >= query.from && n < query.to);
+        const overlap = stayNights.filter((n) => n >= from && n < to);
         for (const night of overlap) {
           hotelRoomsSold += 1;
           hotelRevenueCents += Math.round(res.totalCents / stayNights.length);
         }
       }
-      roomsAvailable += hotelRoomsAvailable;
-      roomsSold += hotelRoomsSold;
-      roomRevenueCents += hotelRevenueCents;
       for (const res of reservations) {
         if (BLOCKING.has(res.status)) {
           const stayNights = nightsBetween(res.checkIn, res.checkOut);
-          guestsNights += (res.adults + res.children) * stayNights.filter((n) => n >= query.from && n < query.to).length;
+          guestsNights += (res.adults + res.children) * stayNights.filter((n) => n >= from && n < to).length;
         }
       }
+      roomsAvailable += hotelRoomsAvailable;
+      roomsSold += hotelRoomsSold;
+      roomRevenueCents += hotelRevenueCents;
       perHotel.push({
         hotelId: hotel.id,
         hotelName: hotel.name,
@@ -74,9 +81,8 @@ export async function registerRoutes(app: FastifyInstance, pms: PmsClient, cache
       });
     }
     return {
-      from: query.from,
-      to: query.to,
-      hotelCount: hotels.length,
+      hotels,
+      perHotel,
       totals: {
         occupancyPct: occupancyPct(roomsSold, roomsAvailable),
         adrCents: adrCents(roomRevenueCents, roomsSold),
@@ -85,8 +91,58 @@ export async function registerRoutes(app: FastifyInstance, pms: PmsClient, cache
         roomsAvailable,
         roomRevenueCents,
         guestsNights
+      }
+    };
+  }
+
+  app.get<{ Querystring: unknown }>('/chain/kpis', async (request) => {
+    const query = z.object({ from: isoDate, to: isoDate }).parse(request.query);
+    if (query.to <= query.from) throw ValidationError('to must be after from');
+    const metrics = await collectChainMetrics(query.from, query.to);
+    return {
+      from: query.from,
+      to: query.to,
+      hotelCount: metrics.hotels.length,
+      totals: metrics.totals,
+      perHotel: metrics.perHotel.sort((a, b) => b.roomRevenueCents - a.roomRevenueCents)
+    };
+  });
+
+  app.get<{ Params: { hotelId: string }; Querystring: unknown }>('/chain/position/:hotelId', async (request) => {
+    const query = z.object({ from: isoDate, to: isoDate }).parse(request.query);
+    if (query.to <= query.from) throw ValidationError('to must be after from');
+    const metrics = await collectChainMetrics(query.from, query.to);
+    const hotel = metrics.perHotel.find((h) => h.hotelId === request.params.hotelId);
+    if (!hotel) throw NotFoundError(`hotel ${request.params.hotelId} not found in chain metrics`);
+    const ranked = [...metrics.perHotel].sort((a, b) => (b.revparCents ?? 0) - (a.revparCents ?? 0));
+    const rank = ranked.findIndex((h) => h.hotelId === request.params.hotelId) + 1;
+    const chainRevpar = metrics.totals.revparCents;
+    return {
+      hotelId: request.params.hotelId,
+      from: query.from,
+      to: query.to,
+      hotel: {
+        occupancyPct: hotel.occupancyPct,
+        adrCents: hotel.adrCents,
+        revparCents: hotel.revparCents,
+        roomsSold: hotel.roomsSold,
+        roomsAvailable: hotel.roomsAvailable
       },
-      perHotel: perHotel.sort((a, b) => Number(b.roomRevenueCents) - Number(a.roomRevenueCents))
+      chain: {
+        hotelCount: metrics.hotels.length,
+        occupancyPct: metrics.totals.occupancyPct,
+        adrCents: metrics.totals.adrCents,
+        revparCents: chainRevpar
+      },
+      rank,
+      revparIndexPct: chainRevpar && chainRevpar > 0 ? Math.round(((hotel.revparCents ?? 0) / chainRevpar) * 1000) / 10 : null,
+      ranking: ranked.map((h) => ({
+        hotelId: h.hotelId,
+        hotelName: h.hotelName,
+        occupancyPct: h.occupancyPct,
+        adrCents: h.adrCents,
+        revparCents: h.revparCents
+      }))
     };
   });
   app.get<{ Params: { hotelId: string }; Querystring: unknown }>('/hotels/:hotelId/kpis', async (request) => {
