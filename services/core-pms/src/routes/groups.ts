@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { ConflictError, NotFoundError, ValidationError, nightsBetween, quoteStay } from '@sistema/shared';
 import type { Db, QueryRow } from '../db';
 import { recordEvent } from './reservations';
+import { assertCorporateAccount } from './corporate';
 
 function cast<T>(rows: QueryRow[]): T[] {
   return rows as unknown as T[];
@@ -34,6 +35,7 @@ async function serializeBlock(db: Db, block: QueryRow): Promise<QueryRow> {
     roomsBlocked: Number(block.rooms_blocked),
     cutoffDate: block.cutoff_date ? new Date(block.cutoff_date as string).toISOString().slice(0, 10) : null,
     status: block.status,
+    corporateAccountId: block.corporate_account_id ?? null,
     pickup: {
       roomsSold: roomedCount,
       roomsLeft: Math.max(Number(block.rooms_blocked) - roomedCount, 0),
@@ -63,7 +65,8 @@ export function registerGroupRoutes(app: FastifyInstance, db: Db): void {
         fromDate: isoDate,
         toDate: isoDate,
         roomsBlocked: z.coerce.number().int().min(1).max(500),
-        cutoffDate: isoDate.optional()
+        cutoffDate: isoDate.optional(),
+        corporateAccountId: z.string().uuid().optional()
       })
       .refine((v) => v.toDate > v.fromDate, { message: 'toDate must be after fromDate' })
       .parse(request.body ?? {});
@@ -72,10 +75,11 @@ export function registerGroupRoutes(app: FastifyInstance, db: Db): void {
       request.params.hotelId
     ]);
     if (!roomType) throw NotFoundError(`room type ${input.roomTypeId} not found`);
+    if (input.corporateAccountId) await assertCorporateAccount(db, request.params.hotelId, input.corporateAccountId);
     const row = await db.queryOne(
-      `INSERT INTO group_blocks (id, hotel_id, name, room_type_id, from_date, to_date, rooms_blocked, cutoff_date)
-       VALUES ($1, $2, $3, $4, $5::date, $6::date, $7, $8::date) RETURNING *`,
-      [randomUUID(), request.params.hotelId, input.name, input.roomTypeId, input.fromDate, input.toDate, input.roomsBlocked, input.cutoffDate ?? null]
+      `INSERT INTO group_blocks (id, hotel_id, name, room_type_id, from_date, to_date, rooms_blocked, cutoff_date, corporate_account_id)
+       VALUES ($1, $2, $3, $4, $5::date, $6::date, $7, $8::date, $9) RETURNING *`,
+      [randomUUID(), request.params.hotelId, input.name, input.roomTypeId, input.fromDate, input.toDate, input.roomsBlocked, input.cutoffDate ?? null, input.corporateAccountId ?? null]
     );
     reply.code(201);
     return serializeBlock(db, row as QueryRow);

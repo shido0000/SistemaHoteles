@@ -29,28 +29,41 @@ interface Block {
   status: string;
 }
 
+interface CorporateAccount {
+  accountId: string;
+  name: string;
+  exposureCents: number;
+  buckets: { current: number; d31_60: number; d61_90: number; d90_plus: number };
+}
+
 export function Comercial({ hotelId }: { hotelId: string }) {
   const [promos, setPromos] = useState<Promo[]>([]);
   const [waitlist, setWaitlist] = useState<WaitlistEntry[]>([]);
   const [blocks, setBlocks] = useState<Block[]>([]);
+  const [accounts, setAccounts] = useState<CorporateAccount[]>([]);
   const [promoCode, setPromoCode] = useState('');
   const [promoPct, setPromoPct] = useState('10');
   const [blockName, setBlockName] = useState('');
   const [blockRooms, setBlockRooms] = useState('10');
+  const [corpName, setCorpName] = useState('');
+  const [corpPct, setCorpPct] = useState('10');
+  const [corpLimit, setCorpLimit] = useState('');
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     if (!hotelId) return;
     try {
-      const [promoList, wait, blockList] = await Promise.all([
+      const [promoList, wait, blockList, corpList] = await Promise.all([
         api<Promo[]>(`/booking-engine/hotels/${hotelId}/promocodes`).catch(() => []),
         api<WaitlistEntry[]>(`/core-pms/hotels/${hotelId}/waitlist`),
-        api<Block[]>(`/core-pms/hotels/${hotelId}/group-blocks`)
+        api<Block[]>(`/core-pms/hotels/${hotelId}/group-blocks`),
+        api<CorporateAccount[]>(`/core-pms/hotels/${hotelId}/corporate/ar-aging`)
       ]);
       setPromos(promoList);
       setWaitlist(wait);
       setBlocks(blockList);
+      setAccounts(corpList);
       setError(null);
     } catch (err) {
       setError((err as Error).message);
@@ -114,11 +127,63 @@ export function Comercial({ hotelId }: { hotelId: string }) {
     }
   }
 
+  async function createAccount(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    try {
+      await api(`/core-pms/hotels/${hotelId}/corporate-accounts`, {
+        method: 'POST',
+        body: JSON.stringify({
+          name: corpName,
+          discountPct: Number(corpPct),
+          ...(corpLimit ? { creditLimitCents: Math.round(Number(corpLimit) * 100) } : {})
+        })
+      });
+      setCorpName('');
+      setNotice(t('cuentaCreada'));
+      await load();
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }
+
   return (
     <section>
       <h2>{t('comercial')}</h2>
       {error && <p className="error">{error}</p>}
       {notice && <p className="notice">{notice}</p>}
+
+      <h3>{t('cuentasCorporativas')}</h3>
+      <table>
+        <thead>
+          <tr>
+            <th>{t('name')}</th>
+            <th>{t('exposicion')}</th>
+            <th>0-30</th>
+            <th>31-60</th>
+            <th>61-90</th>
+            <th>90+</th>
+          </tr>
+        </thead>
+        <tbody>
+          {accounts.map((a) => (
+            <tr key={a.accountId}>
+              <td>{a.name}</td>
+              <td>{(a.exposureCents / 100).toFixed(2)} €</td>
+              <td>{(a.buckets.current / 100).toFixed(2)}</td>
+              <td>{(a.buckets.d31_60 / 100).toFixed(2)}</td>
+              <td>{(a.buckets.d61_90 / 100).toFixed(2)}</td>
+              <td>{(a.buckets.d90_plus / 100).toFixed(2)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <form onSubmit={createAccount} className="inline-form">
+        <input placeholder={t('nombreEmpresa')} value={corpName} onChange={(e) => setCorpName(e.target.value)} required />
+        <input type="number" min="0" max="100" value={corpPct} onChange={(e) => setCorpPct(e.target.value)} required />
+        <input type="number" min="0" placeholder={t('limiteCredito')} value={corpLimit} onChange={(e) => setCorpLimit(e.target.value)} />
+        <button type="submit">{t('create')}</button>
+      </form>
 
       <h3>{t('promocodes')}</h3>
       <table>
