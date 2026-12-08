@@ -4,8 +4,23 @@ import { z } from 'zod';
 import { ivaCents, ieetCents, huella, usaliSummary, nightsBetween, IVA_LODGING_PCT } from '@sistema/shared';
 import { cast, Db, PmsClient, NotFoundError, ConflictError } from '@sistema/service-kit';
 import { invoiceHtml } from './print';
+import { buildVerifactuXml, sendVerifactu } from './verifactu';
 
 const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'expected YYYY-MM-DD');
+
+interface VerifactuRow {
+  number: string;
+  issuer_nif: string;
+  issued_at: string | Date;
+  base_cents: number | string;
+  iva_cents: number | string;
+  ieet_cents: number | string;
+  total_cents: number | string;
+  huella: string;
+  prev_huella: string | null;
+  kind: string;
+  aeat_status: string;
+}
 
 async function nextInvoiceNumber(db: Db, hotelId: string, series: string, year: number): Promise<{ number: string; numberSeq: number }> {
   await db.query(
@@ -241,5 +256,41 @@ export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClien
     );
     const total = rows.reduce((acc, r) => acc + Number((r as { ieet_cents: number }).ieet_cents), 0);
     return { hotelId: request.params.hotelId, totalIeetCents: total, byDay: cast(rows) };
+  });
+
+  app.post<{ Params: { id: string } }>('/invoices/:id/verifactu/send', async (request) => {
+    const invoice = await db.queryOne<Record<string, unknown> & VerifactuRow>('SELECT * FROM invoices WHERE id = $1', [request.params.id]);
+    if (!invoice) throw NotFoundError(`invoice ${request.params.id} not found`);
+    if (invoice.aeat_status === 'sent') throw ConflictError('invoice already sent to AEAT');
+    const xml = buildVerifactuXml(
+      {
+        number: String(invoice.number),
+        issuer_nif: String(invoice.issuer_nif),
+        issued_at: invoice.issued_at,
+        base_cents: invoice.base_cents,
+        iva_cents: invoice.iva_cents,
+        ieet_cents: invoice.ieet_cents,
+        total_cents: invoice.total_cents,
+        huella: String(invoice.huella),
+        prev_huella: invoice.prev_huella === null ? null : String(invoice.prev_huella),
+        kind: String(invoice.kind)
+      },
+      invoice.prev_huella === null ? null : String(invoice.prev_huella)
+    );
+    const result = await sendVerifactu(xml);
+    const row = await db.queryOne(
+      "UPDATE invoices SET aeat_csv = $2, aeat_status = 'sent', aeat_sent_at = now(), aeat_mode = $3 WHERE id = $1 RETURNING id, number, aeat_csv, aeat_status, aeat_sent_at, aeat_mode",
+      [request.params.id, result.csv, result.mode]
+    );
+    return { invoice: row, mode: result.mode, estado: result.estado };
+  });
+
+  app.get<{ Params: { id: string } }>('/invoices/:id/verifactu/status', async (request) => {
+    const invoice = await db.queryOne(
+      'SELECT id, number, aeat_csv, aeat_status, aeat_sent_at, aeat_mode FROM invoices WHERE id = $1',
+      [request.params.id]
+    );
+    if (!invoice) throw NotFoundError(`invoice ${request.params.id} not found`);
+    return invoice;
   });
 }

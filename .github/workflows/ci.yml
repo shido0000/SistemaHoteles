@@ -39,6 +39,8 @@ jobs:
           npm test -w @sistema/finance
           npm test -w @sistema/crm
           npm test -w @sistema/gateway
+          npm test -w @sistema/payments
+          npm test -w @sistema/channel-manager
       - name: Coverage (unit tests)
         run: node --test --experimental-test-coverage packages/shared/dist/test/*.test.js packages/service-kit/dist/test/*.test.js
       - name: Build admin app
@@ -82,6 +84,7 @@ jobs:
             esac
             extra=""
             if [ "$svc" = "gateway" ]; then extra="JWT_SECRET=ci-secret"; fi
+            if [ "$svc" = "payments" ]; then extra="REDSYS_SECRET_KEY=Y2ktcmVkc3lzLXNlY3JldC0yNGJ5dGVz STRIPE_WEBHOOK_SECRET=whsec_ci"; fi
             (cd services/$svc && eval "DATABASE_URL=$DATABASE_URL PORT=$port PMS_BASE_URL=$PMS_BASE_URL $extra node dist/server.js > /tmp/$svc.log 2>&1 &")
           done
           sleep 8
@@ -103,6 +106,8 @@ jobs:
         run: node scripts/smoke-platform.js
       - name: Smoke buyer (onboarding + facturación + folio + cadena + CRM + chat + upsells)
         run: node scripts/smoke-buyer.js
+      - name: Smoke block1 (Redsys + Stripe + iCal + Booking XML + Verifactu + SES + WhatsApp/SMS + cerraduras/BMS)
+        run: node scripts/smoke-block1.js
       - name: Print service logs on failure
         if: failure()
         run: |

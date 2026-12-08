@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { cast, Db, NotFoundError, ConflictError } from '@sistema/service-kit';
+import { issueLockCredential, setBmsState } from './providers';
 
 const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'expected YYYY-MM-DD');
 
@@ -140,5 +141,35 @@ export async function registerRoutes(app: FastifyInstance, db: Db): Promise<void
         [request.params.hotelId, query.roomNumber ?? null, query.limit ?? 200]
       )
     );
+  });
+
+  app.post<{ Params: { roomNumber: string }; Body: unknown }>('/rooms/:roomNumber/lock-credential', async (request) => {
+    const input = z
+      .object({
+        hotelId: z.string().uuid(),
+        validFrom: z.string().datetime(),
+        validUntil: z.string().datetime()
+      })
+      .parse(request.body);
+    const credential = await issueLockCredential(request.params.roomNumber, input.validFrom, input.validUntil);
+    await db.query('INSERT INTO lock_events (id, hotel_id, room_number, action, source) VALUES ($1, $2, $3, $4, $5)', [
+      randomUUID(), input.hotelId, request.params.roomNumber, 'unlock', 'mobile_key'
+    ]);
+    return { roomNumber: request.params.roomNumber, ...credential };
+  });
+
+  app.post<{ Params: { roomNumber: string }; Body: unknown }>('/rooms/:roomNumber/bms/mode', async (request) => {
+    const input = z
+      .object({
+        hotelId: z.string().uuid(),
+        mode: z.enum(['comfort', 'eco', 'unoccupied', 'off'])
+      })
+      .parse(request.body);
+    const result = await setBmsState(request.params.roomNumber, input.mode);
+    await db.query(
+      'INSERT INTO sensor_readings (id, hotel_id, sensor_type, zone, value, unit) VALUES ($1, $2, $3, $4, $5, $6)',
+      [randomUUID(), input.hotelId, 'temperature', `room:${request.params.roomNumber}`, 0, `bms_mode:${result.applied}`]
+    );
+    return { roomNumber: request.params.roomNumber, ...result };
   });
 }

@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { cast, Db, PmsClient, ConflictError, NotFoundError } from '@sistema/service-kit';
+import { redsysInitPayment, verifyRedsysNotification, decodeNotification, isApprovedResponse } from './redsys';
+import { stripeCreatePaymentIntent, verifyStripeSignature } from './stripe';
 
 interface IntentRow {
   id: string;
@@ -19,7 +21,37 @@ async function requireIntent(db: Db, id: string): Promise<IntentRow> {
   return intent;
 }
 
+export async function captureIntent(db: Db, pms: PmsClient, intent: IntentRow): Promise<IntentRow> {
+  await db.query('INSERT INTO payment_transactions (id, intent_id, type, amount_cents) VALUES ($1, $2, $3, $4)', [
+    randomUUID(),
+    intent.id,
+    'capture',
+    intent.amount_cents
+  ]);
+  const row = await db.queryOne<IntentRow>("UPDATE payment_intents SET status = 'captured' WHERE id = $1 RETURNING *", [intent.id]);
+  await pms.request('POST', `/reservations/${intent.reservation_code}/payments`, {
+    description: `Pago con tarjeta (${intent.provider})`,
+    amountCents: intent.amount_cents,
+    pspIntentId: intent.id
+  });
+  return row as IntentRow;
+}
+
 export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClient): Promise<void> {
+  app.addContentTypeParser('application/x-www-form-urlencoded', { parseAs: 'string' }, (_req, body, done) => {
+    done(null, body);
+  });
+
+  app.addContentTypeParser('application/json', { parseAs: 'string' }, (req, body, done) => {
+    (req as unknown as { rawBody: string }).rawBody = body as string;
+    try {
+      done(null, JSON.parse(body as string));
+    } catch (err) {
+      (err as { statusCode: number }).statusCode = 400;
+      done(err as Error, undefined);
+    }
+  });
+
   app.post<{ Body: unknown }>('/intents', async (request, reply) => {
     const input = z
       .object({
@@ -64,17 +96,7 @@ export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClien
   app.post<{ Params: { id: string } }>('/intents/:id/capture', async (request, reply) => {
     const intent = await requireIntent(db, request.params.id);
     if (intent.status !== 'authorized') throw ConflictError(`intent is ${intent.status}, not authorized`);
-    await db.query('INSERT INTO payment_transactions (id, intent_id, type, amount_cents) VALUES ($1, $2, $3, $4)', [
-      randomUUID(),
-      intent.id,
-      'capture',
-      intent.amount_cents
-    ]);
-    const row = await db.queryOne<IntentRow>("UPDATE payment_intents SET status = 'captured' WHERE id = $1 RETURNING *", [intent.id]);
-    await pms.request('POST', `/reservations/${intent.reservation_code}/charges`, {
-      description: `Pago con tarjeta (${intent.provider})`,
-      amountCents: intent.amount_cents
-    });
+    const row = await captureIntent(db, pms, intent);
     reply.code(200);
     return row;
   });
@@ -133,6 +155,7 @@ export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClien
       [depositId, input.reservationCode, input.hotelId, input.amountCents, intentId]
     );
     await pms.request('POST', `/reservations/${input.reservationCode}/payments`, {
+      description: 'Deposito',
       amountCents: input.amountCents,
       method: input.method,
       pspIntentId: intentId
@@ -186,5 +209,131 @@ export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClien
 
   app.get<{ Params: { hotelId: string } }>('/hotels/:hotelId/remittances', async (request) => {
     return cast(await db.query('SELECT * FROM ota_remittances WHERE hotel_id = $1 ORDER BY period_from', [request.params.hotelId]));
+  });
+
+  app.post<{ Params: { id: string }; Body: unknown }>('/intents/:id/redsys/init', async (request) => {
+    const intent = await requireIntent(db, request.params.id);
+    if (intent.status !== 'requires_payment') throw ConflictError(`intent is ${intent.status}, not requires_payment`);
+    const input = z
+      .object({
+        merchantCode: z.string().min(1),
+        terminal: z.string().min(1).default('1'),
+        urlOk: z.string().url().optional(),
+        urlKo: z.string().url().optional(),
+        merchantUrl: z.string().url().optional()
+      })
+      .parse(request.body);
+    const secretKey = process.env.REDSYS_SECRET_KEY;
+    if (!secretKey) {
+      throw ConflictError('REDSYS_SECRET_KEY no configurada: modo simulacion activo, configure el entorno para pagos reales');
+    }
+    const order = intent.id.replace(/-/g, '').slice(0, 12).toUpperCase();
+    const form = redsysInitPayment(secretKey, {
+      order,
+      amountCents: intent.amount_cents,
+      currency: intent.currency === 'EUR' ? '978' : intent.currency,
+      merchantCode: input.merchantCode,
+      terminal: input.terminal,
+      transactionType: '0',
+      urlOk: input.urlOk,
+      urlKo: input.urlKo,
+      notificationUrl: input.merchantUrl
+    });
+    await db.query("UPDATE payment_intents SET threeds = 'required', provider_ref = $2 WHERE id = $1", [intent.id, order]);
+    return { formAction: 'https://sis.redsys.es/sis/realizePayment', form };
+  });
+
+  app.post('/webhooks/redsys', async (request, reply) => {
+    const secretKey = process.env.REDSYS_SECRET_KEY;
+    const raw = typeof request.body === 'string' ? request.body : '';
+    const form = new URLSearchParams(raw);
+    const merchantParameters = form.get('Ds_MerchantParameters') ?? '';
+    const signature = (form.get('Ds_Signature') ?? '').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    if (!secretKey || !merchantParameters || !signature) {
+      reply.code(400);
+      return { ok: false, reason: 'missing notification fields or REDSYS_SECRET_KEY' };
+    }
+    if (!verifyRedsysNotification(secretKey, merchantParameters, signature)) {
+      reply.code(400);
+      return { ok: false, reason: 'invalid signature' };
+    }
+    const notification = decodeNotification(merchantParameters);
+    const intent = await db.queryOne<IntentRow>('SELECT * FROM payment_intents WHERE provider_ref = $1', [notification.order]);
+    if (!intent) {
+      reply.code(200);
+      return { ok: true, ignored: 'unknown order' };
+    }
+    if (intent.status === 'captured') {
+      reply.code(200);
+      return { ok: true, ignored: 'already captured' };
+    }
+    if (isApprovedResponse(notification.responseCode)) {
+      if (intent.status === 'requires_payment') {
+        await db.query('INSERT INTO payment_transactions (id, intent_id, type, amount_cents) VALUES ($1, $2, $3, $4)', [
+          randomUUID(), intent.id, 'authorize', intent.amount_cents
+        ]);
+        await db.query("UPDATE payment_intents SET status = 'authorized' WHERE id = $1", [intent.id]);
+      }
+      await captureIntent(db, pms, await requireIntent(db, intent.id));
+      reply.code(200);
+      return { ok: true, captured: true };
+    }
+    await db.query("UPDATE payment_intents SET status = 'failed', provider_ref = $2 WHERE id = $1", [intent.id, String(notification.responseCode)]);
+    reply.code(200);
+    return { ok: true, captured: false, responseCode: notification.responseCode };
+  });
+
+  app.post<{ Params: { id: string }; Body: unknown }>('/intents/:id/stripe/session', async (request) => {
+    const intent = await requireIntent(db, request.params.id);
+    if (intent.status !== 'requires_payment') throw ConflictError(`intent is ${intent.status}, not requires_payment`);
+    const secretKey = process.env.STRIPE_SECRET_KEY;
+    if (!secretKey) {
+      throw ConflictError('STRIPE_SECRET_KEY no configurada: modo simulacion activo, configure el entorno para pagos reales');
+    }
+    const result = await stripeCreatePaymentIntent(secretKey, intent.amount_cents, intent.currency, {
+      reservationCode: intent.reservation_code,
+      hotelId: intent.hotel_id,
+      localIntentId: intent.id
+    });
+    if ('error' in result) throw ConflictError(`stripe error: ${result.error}`);
+    await db.query("UPDATE payment_intents SET provider_ref = $2, threeds = 'required' WHERE id = $1", [intent.id, result.intent.id]);
+    return { stripeIntentId: result.intent.id, clientSecret: result.intent.client_secret, status: result.intent.status };
+  });
+
+  app.post('/webhooks/stripe', async (request, reply) => {
+    const raw =
+      typeof request.body === 'string'
+        ? request.body
+        : (request as unknown as { rawBody?: string }).rawBody ?? JSON.stringify(request.body ?? {});
+    const signatureHeader = String(request.headers['stripe-signature'] ?? '');
+    const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
+    if (!webhookSecret) {
+      reply.code(400);
+      return { ok: false, reason: 'STRIPE_WEBHOOK_SECRET not configured' };
+    }
+    const verification = verifyStripeSignature(webhookSecret, raw, signatureHeader);
+    if (!verification.valid) {
+      reply.code(400);
+      return { ok: false, reason: verification.reason };
+    }
+    const event = JSON.parse(raw) as { type?: string; data?: { object?: { id?: string } } };
+    if (event.type !== 'payment_intent.succeeded' || !event.data?.object?.id) {
+      reply.code(200);
+      return { ok: true, ignored: event.type ?? 'unknown' };
+    }
+    const intent = await db.queryOne<IntentRow>('SELECT * FROM payment_intents WHERE provider_ref = $1', [event.data.object.id]);
+    if (!intent || intent.status === 'captured') {
+      reply.code(200);
+      return { ok: true, ignored: 'unknown or already captured' };
+    }
+    if (intent.status === 'requires_payment') {
+      await db.query('INSERT INTO payment_transactions (id, intent_id, type, amount_cents) VALUES ($1, $2, $3, $4)', [
+        randomUUID(), intent.id, 'authorize', intent.amount_cents
+      ]);
+      await db.query("UPDATE payment_intents SET status = 'authorized' WHERE id = $1", [intent.id]);
+    }
+    await captureIntent(db, pms, await requireIntent(db, intent.id));
+    reply.code(200);
+    return { ok: true, captured: true };
   });
 }

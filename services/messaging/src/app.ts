@@ -2,6 +2,25 @@ import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { cast, Db, OutboxPoller, PmsClient, NotFoundError, type OutboxEventPayload } from '@sistema/service-kit';
+import { sendWhatsApp, sendTwilioSms, type ProviderSendResult } from './providers';
+
+async function deliverMessage(channel: string, to: string | null, body: string): Promise<ProviderSendResult> {
+  if (channel === 'whatsapp' && to) {
+    try {
+      return await sendWhatsApp(to, body);
+    } catch {
+      return { mode: 'mock', status: 'failed' };
+    }
+  }
+  if (channel === 'sms' && to) {
+    try {
+      return await sendTwilioSms(to, body);
+    } catch {
+      return { mode: 'mock', status: 'failed' };
+    }
+  }
+  return { mode: 'mock', status: 'sent' };
+}
 
 export function renderTemplate(body: string, vars: Record<string, string>): string {
   return body.replace(/\{\{(\w+)\}\}/g, (_, key: string) => vars[key] ?? '');
@@ -92,14 +111,16 @@ export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClien
       reservationCode: request.params.code,
       hotelId
     });
+    const to = template.channel === 'whatsapp' || template.channel === 'sms' ? String(guest?.phone ?? '') : String(guest?.email ?? '');
+    const delivery = await deliverMessage(template.channel, to || null, body);
     const id = randomUUID();
     await db.query(
       `INSERT INTO messages (id, hotel_id, reservation_code, guest_email, channel, template_code, body, status, trigger_source)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, 'sent', 'manual')`,
-      [id, hotelId, request.params.code, guest?.email ?? null, template.channel, template.code, body]
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'manual')`,
+      [id, hotelId, request.params.code, guest?.email ?? null, template.channel, template.code, body, delivery.status]
     );
     reply.code(201);
-    return { id, channel: template.channel, body, to: guest?.email ?? null };
+    return { id, channel: template.channel, body, to: guest?.email ?? null, deliveryMode: delivery.mode, status: delivery.status };
   });
 
   app.get<{ Params: { code: string } }>('/reservations/:code/messages', async (request) => {
