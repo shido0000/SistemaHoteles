@@ -126,6 +126,8 @@ jobs:
         run: node scripts/smoke-j.js
       - name: Smoke Ronda K (cotización y cancelación self-service + modelo 216 IEET)
         run: node scripts/smoke-k.js
+      - name: Smoke Ronda L (modelo 347 + autopilot RMS + auto-asignación housekeeping)
+        run: node scripts/smoke-l.js
       - name: Print service logs on failure
         if: failure()
         run: |
