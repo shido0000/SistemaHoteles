@@ -106,6 +106,15 @@ const DICT: Record<Lang, Record<string, string>> = {
     precioDirecto: 'Precio directo',
     precioOta: 'Precio OTA',
     sinInfracciones: 'Sin infracciones de paridad',
+    restricciones: 'Restricciones tarifarias',
+    minEstancia: 'Mín. estancia',
+    cierreLlegadas: 'Cierre de llegadas',
+    cierreSalidas: 'Cierre de salidas',
+    todasHabitaciones: 'Todos los tipos',
+    restriccionCreada: 'Restricción creada',
+    restriccionEliminada: 'Restricción eliminada',
+    disponibilidad: 'Disponibilidad',
+    habitacionesLibres: 'hab. libres',
   },
   en: {
     login: 'Sign in',
@@ -212,6 +221,15 @@ const DICT: Record<Lang, Record<string, string>> = {
     precioDirecto: 'Direct price',
     precioOta: 'OTA price',
     sinInfracciones: 'No parity violations',
+    restricciones: 'Rate restrictions',
+    minEstancia: 'Min. stay',
+    cierreLlegadas: 'Closed to arrival',
+    cierreSalidas: 'Closed to departure',
+    todasHabitaciones: 'All room types',
+    restriccionCreada: 'Restriction created',
+    restriccionEliminada: 'Restriction deleted',
+    disponibilidad: 'Availability',
+    habitacionesLibres: 'rooms left',
   }
 };
 

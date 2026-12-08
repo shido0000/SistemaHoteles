@@ -36,6 +36,22 @@ interface CorporateAccount {
   buckets: { current: number; d31_60: number; d61_90: number; d90_plus: number };
 }
 
+interface Restriction {
+  id: string;
+  roomTypeId: string | null;
+  fromDate: string;
+  toDate: string;
+  minStay: number | null;
+  closedToArrival: boolean;
+  closedToDeparture: boolean;
+}
+
+interface WaitlistMatch {
+  id: string;
+  roomsAvailable: number;
+  available: boolean;
+}
+
 interface ParityReport {
   ratesChecked: number;
   violations: Array<{
@@ -63,6 +79,15 @@ export function Comercial({ hotelId }: { hotelId: string }) {
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [parity, setParity] = useState<ParityReport | null>(null);
+  const [restrictions, setRestrictions] = useState<Restriction[]>([]);
+  const [matches, setMatches] = useState<Record<string, WaitlistMatch>>({});
+  const [roomTypes, setRoomTypes] = useState<Array<{ id: string; code: string }>>([]);
+  const [restrRoomType, setRestrRoomType] = useState('');
+  const [restrFrom, setRestrFrom] = useState('');
+  const [restrTo, setRestrTo] = useState('');
+  const [restrMinStay, setRestrMinStay] = useState('');
+  const [restrCta, setRestrCta] = useState(false);
+  const [restrCtd, setRestrCtd] = useState(false);
 
   useEffect(() => {
     if (!hotelId) return;
@@ -71,21 +96,28 @@ export function Comercial({ hotelId }: { hotelId: string }) {
     api<ParityReport>(`/channel-manager/parity?hotelId=${hotelId}&from=${from}&to=${to}`)
       .then(setParity)
       .catch(() => setParity(null));
+    api<Array<{ id: string; code: string }>>(`/core-pms/hotels/${hotelId}/room-types`)
+      .then(setRoomTypes)
+      .catch(() => setRoomTypes([]));
   }, [hotelId]);
 
   const load = useCallback(async () => {
     if (!hotelId) return;
     try {
-      const [promoList, wait, blockList, corpList] = await Promise.all([
+      const [promoList, wait, blockList, corpList, restrList, matchList] = await Promise.all([
         api<Promo[]>(`/booking-engine/hotels/${hotelId}/promocodes`).catch(() => []),
         api<WaitlistEntry[]>(`/core-pms/hotels/${hotelId}/waitlist`),
         api<Block[]>(`/core-pms/hotels/${hotelId}/group-blocks`),
-        api<CorporateAccount[]>(`/core-pms/hotels/${hotelId}/corporate/ar-aging`)
+        api<CorporateAccount[]>(`/core-pms/hotels/${hotelId}/corporate/ar-aging`),
+        api<Restriction[]>(`/core-pms/hotels/${hotelId}/restrictions`),
+        api<{ matches: WaitlistMatch[] }>(`/core-pms/hotels/${hotelId}/waitlist/matches`)
       ]);
       setPromos(promoList);
       setWaitlist(wait);
       setBlocks(blockList);
       setAccounts(corpList);
+      setRestrictions(restrList);
+      setMatches(Object.fromEntries(matchList.matches.map((m) => [m.id, m])));
       setError(null);
     } catch (err) {
       setError((err as Error).message);
@@ -143,6 +175,44 @@ export function Comercial({ hotelId }: { hotelId: string }) {
       });
       setBlockName('');
       setNotice(t('blockCreated'));
+      await load();
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }
+
+  async function createRestriction(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    try {
+      await api(`/core-pms/hotels/${hotelId}/restrictions`, {
+        method: 'POST',
+        body: JSON.stringify({
+          ...(restrRoomType ? { roomTypeId: restrRoomType } : {}),
+          fromDate: restrFrom,
+          toDate: restrTo,
+          ...(restrMinStay ? { minStay: Number(restrMinStay) } : {}),
+          closedToArrival: restrCta,
+          closedToDeparture: restrCtd
+        })
+      });
+      setRestrFrom('');
+      setRestrTo('');
+      setRestrMinStay('');
+      setRestrCta(false);
+      setRestrCtd(false);
+      setNotice(t('restriccionCreada'));
+      await load();
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }
+
+  async function deleteRestriction(id: string) {
+    setError(null);
+    try {
+      await api(`/core-pms/restrictions/${id}`, { method: 'DELETE' });
+      setNotice(t('restriccionEliminada'));
       await load();
     } catch (err) {
       setError((err as Error).message);
@@ -240,29 +310,97 @@ export function Comercial({ hotelId }: { hotelId: string }) {
           <tr>
             <th>{t('guest')}</th>
             <th>{t('fechas')}</th>
+            <th>{t('disponibilidad')}</th>
             <th>{t('status')}</th>
             <th>{t('actions')}</th>
           </tr>
         </thead>
         <tbody>
-          {waitlist.map((w) => (
-            <tr key={w.id}>
+          {waitlist.map((w) => {
+            const match = matches[w.id];
+            return (
+              <tr key={w.id}>
+                <td>
+                  {w.guestName} ({w.guestEmail})
+                </td>
+                <td>
+                  {w.checkIn} → {w.checkOut}
+                </td>
+                <td>
+                  {w.status === 'waiting' && match
+                    ? match.available
+                      ? `✓ ${match.roomsAvailable} ${t('habitacionesLibres')}`
+                      : '✗'
+                    : '—'}
+                </td>
+                <td>{w.convertedCode ?? w.status}</td>
+                <td>
+                  {w.status === 'waiting' && (
+                    <button onClick={() => convert(w.id)} disabled={match ? !match.available : false}>
+                      {t('convertir')}
+                    </button>
+                  )}
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+
+      <h3>{t('restricciones')}</h3>
+      <table>
+        <thead>
+          <tr>
+            <th>{t('roomTypes')}</th>
+            <th>{t('fechas')}</th>
+            <th>{t('minEstancia')}</th>
+            <th>{t('cierreLlegadas')}</th>
+            <th>{t('cierreSalidas')}</th>
+            <th>{t('actions')}</th>
+          </tr>
+        </thead>
+        <tbody>
+          {restrictions.length === 0 && (
+            <tr>
+              <td colSpan={6}>—</td>
+            </tr>
+          )}
+          {restrictions.map((r) => (
+            <tr key={r.id}>
+              <td>{r.roomTypeId ? (roomTypes.find((rt) => rt.id === r.roomTypeId)?.code ?? r.roomTypeId.slice(0, 8)) : t('todasHabitaciones')}</td>
               <td>
-                {w.guestName} ({w.guestEmail})
+                {r.fromDate} → {r.toDate}
               </td>
+              <td>{r.minStay ?? '—'}</td>
+              <td>{r.closedToArrival ? '✓' : '—'}</td>
+              <td>{r.closedToDeparture ? '✓' : '—'}</td>
               <td>
-                {w.checkIn} → {w.checkOut}
-              </td>
-              <td>{w.convertedCode ?? w.status}</td>
-              <td>
-                {w.status === 'waiting' && (
-                  <button onClick={() => convert(w.id)}>{t('convertir')}</button>
-                )}
+                <button onClick={() => deleteRestriction(r.id)}>✗</button>
               </td>
             </tr>
           ))}
         </tbody>
       </table>
+      <form onSubmit={createRestriction} className="inline-form">
+        <select value={restrRoomType} onChange={(e) => setRestrRoomType(e.target.value)}>
+          <option value="">{t('todasHabitaciones')}</option>
+          {roomTypes.map((rt) => (
+            <option key={rt.id} value={rt.id}>
+              {rt.code}
+            </option>
+          ))}
+        </select>
+        <input type="date" value={restrFrom} onChange={(e) => setRestrFrom(e.target.value)} required />
+        <input type="date" value={restrTo} onChange={(e) => setRestrTo(e.target.value)} required />
+        <input type="number" min="1" max="30" placeholder={t('minEstancia')} value={restrMinStay} onChange={(e) => setRestrMinStay(e.target.value)} />
+        <label>
+          <input type="checkbox" checked={restrCta} onChange={(e) => setRestrCta(e.target.checked)} /> {t('cierreLlegadas')}
+        </label>
+        <label>
+          <input type="checkbox" checked={restrCtd} onChange={(e) => setRestrCtd(e.target.checked)} /> {t('cierreSalidas')}
+        </label>
+        <button type="submit">{t('create')}</button>
+      </form>
 
       <h3>{t('bloques')}</h3>
       <table>

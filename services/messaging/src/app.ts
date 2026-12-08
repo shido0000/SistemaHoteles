@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import { cast, Db, OutboxPoller, PmsClient, NotFoundError, type OutboxEventPayload } from '@sistema/service-kit';
+import { cast, Db, OutboxPoller, PmsClient, NotFoundError, type OutboxEventPayload, type QueryRow } from '@sistema/service-kit';
 import { sendWhatsApp, sendTwilioSms, type ProviderSendResult } from './providers';
 
 async function deliverMessage(channel: string, to: string | null, body: string): Promise<ProviderSendResult> {
@@ -158,7 +158,7 @@ export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClien
   });
 
   app.get<{ Params: { hotelId: string } }>('/hotels/:hotelId/journeys', async (request) => {
-    return cast(
+    const rows = cast<QueryRow & { run_count: string }>(
       await db.query(
         `SELECT j.id, j.hotel_id AS "hotelId", j.trigger_type AS "triggerType", j.template_code AS "templateCode",
                 j.enabled, j.created_at AS "createdAt",
@@ -166,7 +166,8 @@ export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClien
          FROM journeys j WHERE j.hotel_id = $1 ORDER BY j.trigger_type`,
         [request.params.hotelId]
       )
-    ).map((j: { run_count: string }) => ({ ...j, runCount: Number(j.run_count) }));
+    );
+    return rows.map((j) => ({ ...j, runCount: Number(j.run_count) }));
   });
 
   app.post<{ Params: { hotelId: string }; Body: unknown }>('/hotels/:hotelId/journeys/run', async (request) => {
