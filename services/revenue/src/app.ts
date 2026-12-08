@@ -229,6 +229,53 @@ export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClien
     return { appliedId: id, ratePlan: updated, previous: rec.basePriceCents, newPriceCents: rec.suggestedPriceCents };
   });
 
+  app.post<{ Params: { hotelId: string }; Body: unknown }>('/rms/:hotelId/autopilot/run', async (request) => {
+    const input = z
+      .object({
+        checkIn: isoDate,
+        checkOut: isoDate,
+        maxDeltaPct: z.coerce.number().min(0).max(100).default(30)
+      })
+      .refine((v) => v.checkOut > v.checkIn, { message: 'checkOut must be after checkIn' })
+      .parse(request.body);
+    const recommendations = await computeRecommendations(db, pms, request.params.hotelId, input.checkIn, input.checkOut);
+    const applied: Array<{ ratePlanId: string; ratePlanCode: string; previous: number; newPriceCents: number; deltaPct: number }> = [];
+    let skipped = 0;
+    for (const rec of recommendations) {
+      const deltaPct = Math.round(((rec.suggestedPriceCents - rec.basePriceCents) / Math.max(rec.basePriceCents, 1)) * 10000) / 100;
+      if (rec.suggestedPriceCents === rec.basePriceCents) {
+        skipped += 1;
+        continue;
+      }
+      if (Math.abs(deltaPct) > input.maxDeltaPct) {
+        skipped += 1;
+        continue;
+      }
+      await pms.request('PATCH', `/rate-plans/${rec.ratePlanId}`, { basePriceCents: rec.suggestedPriceCents });
+      const id = randomUUID();
+      await db.query(
+        `INSERT INTO applied_recommendations (id, hotel_id, rate_plan_id, base_price_cents, new_price_cents, occupancy_pct, compset_index)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        [id, request.params.hotelId, rec.ratePlanId, rec.basePriceCents, rec.suggestedPriceCents, rec.occupancyPct, rec.compsetIndex]
+      );
+      applied.push({
+        ratePlanId: rec.ratePlanId,
+        ratePlanCode: rec.ratePlanCode,
+        previous: rec.basePriceCents,
+        newPriceCents: rec.suggestedPriceCents,
+        deltaPct
+      });
+    }
+    return {
+      hotelId: request.params.hotelId,
+      checkIn: input.checkIn,
+      checkOut: input.checkOut,
+      evaluated: recommendations.length,
+      applied,
+      skipped
+    };
+  });
+
   app.post<{ Params: { hotelId: string }; Body: unknown }>('/crs/:hotelId/corporate-accounts', async (request, reply) => {
     const input = z
       .object({

@@ -405,6 +405,37 @@ export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClien
     };
   });
 
+  app.get<{ Params: { hotelId: string }; Querystring: unknown }>('/hotels/:hotelId/347', async (request) => {
+    const query = z.object({ year: z.coerce.number().int().min(2000).max(2100) }).parse(request.query);
+    const rows = await db.query(
+      `SELECT customer_nif, SUM(base_cents) AS base_cents, SUM(total_cents) AS total_cents, COUNT(*) AS doc_count
+       FROM invoices
+       WHERE hotel_id = $1 AND status IN ('issued', 'rectified')
+         AND customer_nif IS NOT NULL
+         AND issued_at >= $2::timestamptz AND issued_at < ($3::date + INTERVAL '1 day')
+       GROUP BY customer_nif ORDER BY total_cents DESC`,
+      [request.params.hotelId, `${query.year}-01-01`, `${query.year}-12-31`]
+    );
+    const byCustomer = cast<{ customer_nif: string; base_cents: string; total_cents: string; doc_count: string }>(rows).map((r) => {
+      const totalCents = Number(r.total_cents);
+      return {
+        customerNif: r.customer_nif,
+        baseCents: Number(r.base_cents),
+        totalCents,
+        documentCount: Number(r.doc_count),
+        declarable: totalCents > 300507
+      };
+    });
+    return {
+      hotelId: request.params.hotelId,
+      model: '347',
+      year: query.year,
+      thresholdCents: 300507,
+      declarableCount: byCustomer.filter((c) => c.declarable).length,
+      byCustomer
+    };
+  });
+
   app.post<{ Body: unknown }>('/invoices', async (request, reply) => {
     const input = z
       .object({
@@ -412,7 +443,8 @@ export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClien
         issuerNif: z.string().regex(/^[A-Z0-9]{9}$/, 'expected Spanish NIF/CIF'),
         category: z.enum(['5', '4', '3', '2', '1', 'apartment', 'aparthotel', 'hostal']).default('4'),
         exemptGuests: z.coerce.number().int().min(0).default(0),
-        series: z.string().min(1).max(10).default('F')
+        series: z.string().min(1).max(10).default('F'),
+        customerNif: z.string().regex(/^[A-Z0-9]{9}$|^$|^\\s*$/).optional()
       })
       .parse(request.body);
     const reservation = await pms.request<Record<string, unknown>>('GET', `/reservations/${input.reservationCode}`);
@@ -439,13 +471,13 @@ export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClien
       `INSERT INTO invoices
          (id, hotel_id, reservation_code, number, series, number_seq, issuer_nif, issued_at,
           base_cents, iva_cents, ieet_cents, total_cents, huella, prev_huella,
-          category, nights, guests, exempt_guests)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8::timestamptz, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+          category, nights, guests, exempt_guests, customer_nif)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8::timestamptz, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
        RETURNING *`,
       [
         id, reservation.hotelId, input.reservationCode, number, input.series, numberSeq, input.issuerNif,
         issuedAt, baseCents, iva, ieet, baseCents + iva + ieet, signature, last?.huella ?? null,
-        input.category, nights, guests, input.exemptGuests
+        input.category, nights, guests, input.exemptGuests, input.customerNif || null
       ]
     );
     reply.code(201);
@@ -481,14 +513,14 @@ export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClien
       `INSERT INTO invoices
          (id, hotel_id, reservation_code, number, series, number_seq, issuer_nif, issued_at,
           base_cents, iva_cents, ieet_cents, total_cents, huella, prev_huella,
-          kind, status, rectifies_invoice_id, category, nights, guests, exempt_guests)
+          kind, status, rectifies_invoice_id, category, nights, guests, exempt_guests, customer_nif)
        VALUES ($1, $2, $3, $4, 'R', $5, $6, $7::timestamptz, $8, $9, $10, $11, $12, $13,
-               'rectification', 'issued', $14, $15, $16, $17, $18)
+               'rectification', 'issued', $14, $15, $16, $17, $18, $19)
        RETURNING *`,
       [
         id, original.hotel_id, original.reservation_code, number, numberSeq, original.issuer_nif,
         issuedAt, baseCents, ivaCents, ieetCents, baseCents + ivaCents + ieetCents, signature,
-        last?.huella ?? null, original.id, original.category, original.nights, original.guests, original.exempt_guests
+        last?.huella ?? null, original.id, original.category, original.nights, original.guests, original.exempt_guests, original.customer_nif ?? null
       ]
     );
     await db.query("UPDATE invoices SET status = 'rectified' WHERE id = $1", [original.id]);

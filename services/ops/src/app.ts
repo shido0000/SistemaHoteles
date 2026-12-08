@@ -273,6 +273,44 @@ export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClien
     }));
   });
 
+  app.post<{ Params: { hotelId: string } }>('/hotels/:hotelId/housekeeping/auto-assign', async (request) => {
+    const attendants = cast<{ id: string; name: string }>(
+      await db.query('SELECT id, name FROM attendants WHERE hotel_id = $1 AND active ORDER BY name', [
+        request.params.hotelId
+      ])
+    );
+    if (attendants.length === 0) throw ValidationError('no active attendants to assign tasks');
+    const load = new Map<string, number>();
+    for (const a of attendants) load.set(a.id, 0);
+    const current = await db.query(
+      "SELECT assignee_id, COUNT(*) AS n FROM tasks WHERE hotel_id = $1 AND status IN ('open', 'in_progress') AND assignee_id IS NOT NULL GROUP BY assignee_id",
+      [request.params.hotelId]
+    );
+    for (const row of cast<{ assignee_id: string; n: string }>(current)) {
+      if (load.has(row.assignee_id)) load.set(row.assignee_id, Number(row.n));
+    }
+    const pending = cast<{ id: string; priority: string }>(
+      await db.query(
+        "SELECT id, priority FROM tasks WHERE hotel_id = $1 AND assignee_id IS NULL AND status = 'pending' ORDER BY CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END, created_at",
+        [request.params.hotelId]
+      )
+    );
+    const assignedNow = new Map<string, number>();
+    for (const task of pending) {
+      const target = attendants.reduce((best, a) => ((load.get(a.id) ?? 0) < (load.get(best.id) ?? 0) ? a : best), attendants[0]);
+      await db.query("UPDATE tasks SET assignee_id = $1, status = 'in_progress' WHERE id = $2", [target.id, task.id]);
+      load.set(target.id, (load.get(target.id) ?? 0) + 1);
+      assignedNow.set(target.id, (assignedNow.get(target.id) ?? 0) + 1);
+    }
+    const byAttendant = attendants.map((a) => ({
+      attendantId: a.id,
+      attendantName: a.name,
+      assignedNow: assignedNow.get(a.id) ?? 0,
+      pendingTotal: load.get(a.id) ?? 0
+    }));
+    return { assigned: pending.length, attendants: attendants.length, byAttendant };
+  });
+
   poller.start();
 }
 

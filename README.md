@@ -204,6 +204,8 @@ NPS, chat huésped-recepción y upsells desde la app de huésped.
 
 21. ✅ Ronda K — autonomía del huésped y fiscalidad completa: **cotización de cancelación** (`GET /reservations/:code/cancellation-quote` con política del rate plan, días para la llegada, % y € de penalización, importe a reembolsar), **cancelación self-service verificada por email** (`POST /reservations/:code/cancel-self`; 403 si el email no coincide con el huésped, compara case-insensitive; aplica la misma penalización y cobro al folio que la cancelación de recepción) y **modelo 216** de IEET (`GET /hotels/:id/ieet/216?year&quarter`) con retenciones netas por categoría de alojamiento. Lógica de penalización unificada entre cotización, cancelación manual y self-service.
 
+22. ✅ Ronda L — fiscalidad anual y automatización operativa: **modelo 347** de operaciones con terceros (`GET /hotels/:id/347?year`; campo `customerNif` opcional en facturas y rectificativas, agregación anual por NIF con umbral legal de 3.005,07 €, solo clientes declarables y exclusión de facturas sin NIF), **autopilot RMS** (`POST /rms/:hotelId/autopilot/run`; aplica las recomendaciones de pricing sobre los rate plans respetando un tope `maxDeltaPct`, registra el histórico en `applied_recommendations` y admite re-ejecución con cap 0% para congelar precios) y **auto-asignación de housekeeping** (`POST /hotels/:hotelId/housekeeping/auto-assign`; reparte las tareas pendientes entre asistentes activos por mínima carga, prioriza high → normal → low y deja todo en `in_progress`).
+
 ## Pendiente — credenciales de producción
 
 Los conectores del bloque 1 ya hablan los protocolos reales; para el paso a producción solo
