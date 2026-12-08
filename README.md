@@ -196,6 +196,8 @@ NPS, chat huésped-recepción y upsells desde la app de huésped.
 
 17. ✅ Ronda G — control de gestión: **presupuestos** por mes y departamento USALI con upsert (`/hotels/:id/budgets`) e informe **presupuesto vs real** con desviaciones desde el diario contable (`/hotels/:id/budget-vs-actual`), **registro de activos** con amortización de compra, garantía, historial de órdenes de trabajo y coste acumulado de mantenimiento (`/hotels/:id/assets`), y **comisiones OTA**: % de comisión por canal, registro de reservas OTA con importe y comisión en el webhook, informe por canal (`/channels/:id/commissions`) y actualización de comisión (`PATCH /channels/:id`). Sección de presupuesto vs real en la página admin Finanzas.
 
+18. ✅ Ronda H — multi-propiedad y control de stocks: **búsqueda de disponibilidad de cadena** (`GET /chain/availability` con filtro por ciudad, disponibilidad mínima por noche y precio desde por tipo), **journeys de mensajería** pre-arrival/post-checkout con plantillas, ejecución manual por fecha y dedupe de envíos (`/hotels/:id/journeys` + `/run`), **par levels de stock** con upsert (`/hotels/:id/stock/par-levels`) y **alertas de reposición** con déficit ordenado (`/hotels/:id/stock/alerts`, incluye ingredientes sin movimientos), y **productividad de housekeeping** por camarero con tareas completadas, pendientes y minutos medios (`/hotels/:id/housekeeping/productivity`). Búsqueda de disponibilidad de cadena en la página admin Cadena.
+
 ## Pendiente — credenciales de producción
 
 Los conectores del bloque 1 ya hablan los protocolos reales; para el paso a producción solo

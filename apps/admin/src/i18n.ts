@@ -92,6 +92,14 @@ const DICT: Record<Lang, Record<string, string>> = {
     salidas: 'Salidas',
     informe: 'Informe',
     limpiar: 'Habitaciones para limpiar',
+    dispCadena: 'Disponibilidad de cadena',
+    buscar: 'Buscar',
+    desde: 'Desde',
+    hasta: 'Hasta',
+    disponibles: 'Disponibles',
+    desdePrecio: 'Desde',
+    sinResultados: 'Sin resultados',
+    tipo: 'Tipo',
   },
   en: {
     login: 'Sign in',
@@ -184,6 +192,14 @@ const DICT: Record<Lang, Record<string, string>> = {
     salidas: 'Departures',
     informe: 'Report',
     limpiar: 'Rooms to clean',
+    dispCadena: 'Chain availability',
+    buscar: 'Search',
+    desde: 'From',
+    hasta: 'To',
+    disponibles: 'Available',
+    desdePrecio: 'From',
+    sinResultados: 'No results',
+    tipo: 'Type',
   }
 };
 

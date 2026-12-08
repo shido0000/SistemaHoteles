@@ -118,6 +118,8 @@ jobs:
         run: node scripts/smoke-f.js
       - name: Smoke Ronda G (presupuestos vs real + activos y mantenimiento + comisiones OTA)
         run: node scripts/smoke-g.js
+      - name: Smoke Ronda H (disponibilidad de cadena + journeys + par levels + productividad housekeeping)
+        run: node scripts/smoke-h.js
       - name: Print service logs on failure
         if: failure()
         run: |

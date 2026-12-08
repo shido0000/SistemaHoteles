@@ -133,6 +133,110 @@ export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClien
     );
   });
 
+  app.post<{ Params: { hotelId: string }; Body: unknown }>('/hotels/:hotelId/journeys', async (request, reply) => {
+    const input = z
+      .object({
+        triggerType: z.enum(['pre_arrival_1d', 'post_checkout_1d']),
+        templateCode: z.string().min(1),
+        enabled: z.boolean().default(true)
+      })
+      .parse(request.body);
+    const template = await db.queryOne('SELECT id FROM templates WHERE hotel_id = $1 AND code = $2 AND active', [
+      request.params.hotelId,
+      input.templateCode
+    ]);
+    if (!template) throw NotFoundError(`template ${input.templateCode} not found for hotel ${request.params.hotelId}`);
+    const row = await db.queryOne(
+      `INSERT INTO journeys (id, hotel_id, trigger_type, template_code, enabled)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (hotel_id, trigger_type) DO UPDATE SET template_code = EXCLUDED.template_code, enabled = EXCLUDED.enabled
+       RETURNING id, hotel_id AS "hotelId", trigger_type AS "triggerType", template_code AS "templateCode", enabled`,
+      [randomUUID(), request.params.hotelId, input.triggerType, input.templateCode, input.enabled]
+    );
+    reply.code(201);
+    return row;
+  });
+
+  app.get<{ Params: { hotelId: string } }>('/hotels/:hotelId/journeys', async (request) => {
+    return cast(
+      await db.query(
+        `SELECT j.id, j.hotel_id AS "hotelId", j.trigger_type AS "triggerType", j.template_code AS "templateCode",
+                j.enabled, j.created_at AS "createdAt",
+                (SELECT COUNT(*) FROM journey_runs jr WHERE jr.journey_id = j.id) AS run_count
+         FROM journeys j WHERE j.hotel_id = $1 ORDER BY j.trigger_type`,
+        [request.params.hotelId]
+      )
+    ).map((j: { run_count: string }) => ({ ...j, runCount: Number(j.run_count) }));
+  });
+
+  app.post<{ Params: { hotelId: string }; Body: unknown }>('/hotels/:hotelId/journeys/run', async (request) => {
+    const input = z.object({ date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional() }).parse(request.body ?? {});
+    const runDate = input.date ?? new Date(Date.now() + 24 * 3600 * 1000).toISOString().slice(0, 10);
+    const journeys = await db.query('SELECT * FROM journeys WHERE hotel_id = $1 AND enabled', [request.params.hotelId]);
+    const summary: Array<{ triggerType: string; templateCode: string; sent: number; skipped: number }> = [];
+    for (const journey of cast<{ id: string; trigger_type: string; template_code: string }>(journeys)) {
+      const isPreArrival = journey.trigger_type === 'pre_arrival_1d';
+      const status = isPreArrival ? 'confirmed' : 'checked_out';
+      const from = new Date(new Date(`${runDate}T00:00:00Z`).getTime() - 24 * 3600 * 1000).toISOString().slice(0, 10);
+      const to = new Date(new Date(`${runDate}T00:00:00Z`).getTime() + 2 * 24 * 3600 * 1000).toISOString().slice(0, 10);
+      const reservations = await pms
+        .request<Array<Record<string, unknown>>>(
+          'GET',
+          `/hotels/${request.params.hotelId}/reservations?from=${from}&to=${to}&status=${status}`
+        )
+        .catch(() => []);
+      const targets = reservations.filter((r) => (isPreArrival ? r.checkIn === runDate : r.checkOut === runDate));
+      const template = await db.queryOne<{ channel: string; body: string; code: string }>(
+        'SELECT * FROM templates WHERE hotel_id = $1 AND code = $2 AND active',
+        [request.params.hotelId, journey.template_code]
+      );
+      let sent = 0;
+      let skipped = 0;
+      if (template) {
+        for (const reservation of targets) {
+          const code = String(reservation.code);
+          const already = await db.queryOne('SELECT id FROM journey_runs WHERE journey_id = $1 AND reservation_code = $2', [
+            journey.id,
+            code
+          ]);
+          if (already) {
+            skipped += 1;
+            continue;
+          }
+          const guest = await pms
+            .request<Record<string, unknown>>('GET', `/guests/${String(reservation.guestId)}`)
+            .catch(() => null);
+          const body = renderTemplate(template.body, {
+            guestFirstName: String(guest?.firstName ?? guest?.first_name ?? ''),
+            reservationCode: code,
+            hotelId: request.params.hotelId
+          });
+          const to =
+            template.channel === 'whatsapp' || template.channel === 'sms'
+              ? String(guest?.phone ?? '')
+              : String(guest?.email ?? '');
+          const delivery = await deliverMessage(template.channel, to || null, body);
+          await db.query(
+            `INSERT INTO messages (id, hotel_id, reservation_code, guest_email, channel, template_code, body, status, trigger_source)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'journey')`,
+            [randomUUID(), request.params.hotelId, code, guest?.email ?? null, template.channel, template.code, body, delivery.status]
+          );
+          await db.query('INSERT INTO journey_runs (id, journey_id, reservation_code, status) VALUES ($1, $2, $3, $4)', [
+            randomUUID(),
+            journey.id,
+            code,
+            delivery.status
+          ]);
+          sent += 1;
+        }
+      } else {
+        skipped = targets.length;
+      }
+      summary.push({ triggerType: journey.trigger_type, templateCode: journey.template_code, sent, skipped });
+    }
+    return { runDate, journeys: summary };
+  });
+
   app.post<{ Params: { code: string }; Body: unknown }>('/reservations/:code/chat', async (request, reply) => {
     const input = z
       .object({

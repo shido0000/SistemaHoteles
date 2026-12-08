@@ -237,6 +237,42 @@ export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClien
     return { workOrdersCreated: created.length, workOrders: created, plansRescheduled: due.length };
   });
 
+  app.get<{ Params: { hotelId: string }; Querystring: unknown }>('/hotels/:hotelId/housekeeping/productivity', async (request) => {
+    const query = z
+      .object({ from: isoDate, to: isoDate })
+      .refine((v) => v.to > v.from, { message: 'to must be after from' })
+      .parse(request.query ?? {});
+    const rows = await db.query(
+      `SELECT a.id AS attendant_id, a.name AS attendant_name, a.shift,
+              COUNT(t.id) FILTER (WHERE t.status = 'done') AS completed_tasks,
+              COALESCE(AVG(EXTRACT(EPOCH FROM (t.completed_at - t.created_at)) / 60) FILTER (WHERE t.status = 'done'), 0) AS avg_minutes,
+              COUNT(t.id) FILTER (WHERE t.status IN ('open', 'in_progress')) AS pending_tasks
+       FROM attendants a
+       LEFT JOIN tasks t ON t.assignee_id = a.id
+         AND (t.completed_at IS NULL
+              OR (t.completed_at >= $2::timestamptz AND t.completed_at < ($3::date + INTERVAL '1 day')))
+       WHERE a.hotel_id = $1 AND a.active
+       GROUP BY a.id, a.name, a.shift
+       ORDER BY completed_tasks DESC, a.name`,
+      [request.params.hotelId, `${query.from}T00:00:00Z`, query.to]
+    );
+    return cast<{
+      attendant_id: string;
+      attendant_name: string;
+      shift: string;
+      completed_tasks: string;
+      avg_minutes: string;
+      pending_tasks: string;
+    }>(rows).map((r) => ({
+      attendantId: r.attendant_id,
+      attendantName: r.attendant_name,
+      shift: r.shift,
+      completedTasks: Number(r.completed_tasks),
+      avgMinutesPerTask: Number(Number(r.avg_minutes).toFixed(1)),
+      pendingTasks: Number(r.pending_tasks)
+    }));
+  });
+
   poller.start();
 }
 

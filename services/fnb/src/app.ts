@@ -181,6 +181,67 @@ export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClien
     });
   });
 
+  app.post<{ Params: { hotelId: string }; Body: unknown }>('/hotels/:hotelId/stock/par-levels', async (request, reply) => {
+    const input = z
+      .object({ lines: z.array(z.object({ ingredient: z.string().min(1), minQty: z.coerce.number().min(0) })).min(1).max(200) })
+      .parse(request.body);
+    for (const line of input.lines) {
+      await db.query(
+        `INSERT INTO stock_par_levels (id, hotel_id, ingredient, min_qty)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (hotel_id, ingredient) DO UPDATE SET min_qty = EXCLUDED.min_qty`,
+        [randomUUID(), request.params.hotelId, line.ingredient, line.minQty]
+      );
+    }
+    reply.code(201);
+    return cast<{ ingredient: string; min_qty: string }>(
+      await db.query('SELECT ingredient, min_qty FROM stock_par_levels WHERE hotel_id = $1 ORDER BY ingredient', [
+        request.params.hotelId
+      ])
+    ).map((r) => ({ ingredient: r.ingredient, minQty: Number(r.min_qty) }));
+  });
+
+  app.get<{ Params: { hotelId: string } }>('/hotels/:hotelId/stock/par-levels', async (request) => {
+    return cast<{ ingredient: string; min_qty: string }>(
+      await db.query('SELECT ingredient, min_qty FROM stock_par_levels WHERE hotel_id = $1 ORDER BY ingredient', [
+        request.params.hotelId
+      ])
+    ).map((r) => ({ ingredient: r.ingredient, minQty: Number(r.min_qty) }));
+  });
+
+  app.get<{ Params: { hotelId: string } }>('/hotels/:hotelId/stock/alerts', async (request) => {
+    const levels = await db.query(
+      `SELECT ingredient, unit,
+              SUM(CASE WHEN type = 'in' THEN qty ELSE 0 END) - SUM(CASE WHEN type IN ('out', 'waste') THEN qty ELSE 0 END) AS on_hand
+       FROM stock_movements WHERE hotel_id = $1
+       GROUP BY ingredient, unit`,
+      [request.params.hotelId]
+    );
+    const pars = await db.query('SELECT ingredient, min_qty FROM stock_par_levels WHERE hotel_id = $1', [
+      request.params.hotelId
+    ]);
+    const parMap = new Map(cast<{ ingredient: string; min_qty: string }>(pars).map((p) => [p.ingredient, Number(p.min_qty)]));
+    const levelMap = new Map(
+      cast<{ ingredient: string; unit: string; on_hand: string }>(levels).map((l) => [l.ingredient, l])
+    );
+    const alerts: Array<{ ingredient: string; unit: string; onHand: number; minQty: number; shortfall: number }> = [];
+    for (const [ingredient, minQty] of parMap) {
+      const level = levelMap.get(ingredient);
+      const onHand = level ? Number(level.on_hand) : 0;
+      if (onHand < minQty) {
+        alerts.push({
+          ingredient,
+          unit: level?.unit ?? 'ud',
+          onHand,
+          minQty,
+          shortfall: minQty - onHand
+        });
+      }
+    }
+    alerts.sort((a, b) => b.shortfall - a.shortfall);
+    return { alerts, checkedAt: new Date().toISOString() };
+  });
+
   app.post<{ Params: { hotelId: string }; Body: unknown }>('/hotels/:hotelId/suppliers', async (request, reply) => {
     const input = z
       .object({ name: z.string().min(1).max(120), taxId: z.string().max(32).optional(), email: z.string().email().optional() })
