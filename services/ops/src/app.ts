@@ -99,17 +99,23 @@ export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClien
       .object({
         hotelId: z.string().uuid(),
         roomId: z.string().uuid().optional(),
+        assetId: z.string().uuid().optional(),
         area: z.string().min(1),
         title: z.string().min(1),
         description: z.string().optional(),
         priority: z.enum(['low', 'normal', 'high', 'critical']).default('normal')
       })
       .parse(request.body);
+    if (input.assetId) {
+      const asset = await db.queryOne('SELECT id, status FROM assets WHERE id = $1 AND hotel_id = $2', [input.assetId, input.hotelId]);
+      if (!asset) throw NotFoundError(`asset ${input.assetId} not found`);
+      if (asset.status !== 'active') throw ValidationError(`asset is ${String(asset.status)}`);
+    }
     const id = randomUUID();
     const row = await db.queryOne(
-      `INSERT INTO work_orders (id, hotel_id, room_id, area, title, description, priority)
-       VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
-      [id, input.hotelId, input.roomId ?? null, input.area, input.title, input.description ?? null, input.priority]
+      `INSERT INTO work_orders (id, hotel_id, room_id, asset_id, area, title, description, priority)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`,
+      [id, input.hotelId, input.roomId ?? null, input.assetId ?? null, input.area, input.title, input.description ?? null, input.priority]
     );
     reply.code(201);
     return row;
@@ -121,12 +127,64 @@ export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClien
     return row;
   });
 
-  app.post<{ Params: { id: string } }>('/work-orders/:id/complete', async (request) => {
+  app.post<{ Params: { id: string }; Body: unknown }>('/work-orders/:id/complete', async (request) => {
+    const input = z
+      .object({ costCents: z.coerce.number().int().min(0).optional() })
+      .parse(request.body ?? {});
     const row = await db.queryOne(
-      "UPDATE work_orders SET status = 'done', completed_at = now() WHERE id = $1 AND status IN ('open', 'in_progress') RETURNING *",
-      [request.params.id]
+      "UPDATE work_orders SET status = 'done', completed_at = now(), cost_cents = COALESCE($2, cost_cents) WHERE id = $1 AND status IN ('open', 'in_progress') RETURNING *",
+      [request.params.id, input.costCents ?? null]
     );
     if (!row) throw NotFoundError(`open work order ${request.params.id} not found`);
+    return row;
+  });
+
+  app.post<{ Params: { hotelId: string }; Body: unknown }>('/hotels/:hotelId/assets', async (request, reply) => {
+    const input = z
+      .object({
+        name: z.string().min(1).max(120),
+        category: z.string().min(1).max(60),
+        location: z.string().max(120).optional(),
+        purchaseDate: isoDate.optional(),
+        purchaseCostCents: z.coerce.number().int().min(0).optional(),
+        warrantyUntil: isoDate.optional()
+      })
+      .parse(request.body ?? {});
+    const id = randomUUID();
+    const row = await db.queryOne(
+      `INSERT INTO assets (id, hotel_id, name, category, location, purchase_date, purchase_cost_cents, warranty_until)
+       VALUES ($1, $2, $3, $4, $5, $6::date, $7, $8::date) RETURNING *`,
+      [id, request.params.hotelId, input.name, input.category, input.location ?? null, input.purchaseDate ?? null, input.purchaseCostCents ?? null, input.warrantyUntil ?? null]
+    );
+    reply.code(201);
+    return row;
+  });
+
+  app.get<{ Params: { hotelId: string }; Querystring: unknown }>('/hotels/:hotelId/assets', async (request) => {
+    const query = z
+      .object({ category: z.string().optional(), status: z.enum(['active', 'retired']).optional() })
+      .parse(request.query ?? {});
+    return cast(
+      await db.query(
+        'SELECT * FROM assets WHERE hotel_id = $1 AND ($2::text IS NULL OR category = $2) AND ($3::text IS NULL OR status = $3) ORDER BY name',
+        [request.params.hotelId, query.category ?? null, query.status ?? null]
+      )
+    );
+  });
+
+  app.get<{ Params: { id: string } }>('/assets/:id', async (request) => {
+    const asset = await db.queryOne('SELECT * FROM assets WHERE id = $1', [request.params.id]);
+    if (!asset) throw NotFoundError(`asset ${request.params.id} not found`);
+    const workOrders = await db.query('SELECT * FROM work_orders WHERE asset_id = $1 ORDER BY created_at DESC', [asset.id]);
+    const maintenanceCost = cast<{ cost_cents: number | null }>(workOrders).reduce((acc, w) => acc + (w.cost_cents ?? 0), 0);
+    return { ...asset, workOrders, maintenanceCostCents: maintenanceCost };
+  });
+
+  app.post<{ Params: { id: string } }>('/assets/:id/retire', async (request) => {
+    const asset = await db.queryOne('SELECT * FROM assets WHERE id = $1', [request.params.id]);
+    if (!asset) throw NotFoundError(`asset ${request.params.id} not found`);
+    if (asset.status !== 'active') throw ValidationError(`asset is ${String(asset.status)}`);
+    const row = await db.queryOne("UPDATE assets SET status = 'retired' WHERE id = $1 RETURNING *", [asset.id]);
     return row;
   });
 

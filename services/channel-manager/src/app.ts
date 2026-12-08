@@ -10,7 +10,8 @@ const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'expected YYYY-MM-DD');
 
 const channelInput = z.object({
   name: z.string().min(1),
-  ota: z.enum(['booking_com', 'expedia', 'airbnb', 'gds', 'corporate'])
+  ota: z.enum(['booking_com', 'expedia', 'airbnb', 'gds', 'corporate']),
+  commissionPct: z.coerce.number().min(0).max(100).default(0)
 });
 
 const listingInput = z.object({
@@ -28,6 +29,7 @@ const otaBookingInput = z.object({
   checkOut: isoDate,
   adults: z.coerce.number().int().min(1).default(2),
   children: z.coerce.number().int().min(0).default(0),
+  amountCents: z.coerce.number().int().min(0).optional(),
   guest: z.object({
     email: z.string().email(),
     firstName: z.string().min(1),
@@ -41,6 +43,7 @@ interface Channel {
   id: string;
   name: string;
   ota: string;
+  commission_pct: number | string | null;
   createdAt: string;
 }
 
@@ -66,6 +69,7 @@ export function buildApp(pms: PmsClient, db: Db): FastifyInstance {
       id: String(row.id),
       name: String(row.name),
       ota: String(row.ota),
+      commission_pct: (row.commission_pct as number | null) ?? 0,
       createdAt: String(row.created_at)
     };
   }
@@ -85,13 +89,25 @@ export function buildApp(pms: PmsClient, db: Db): FastifyInstance {
     const input = channelInput.parse(request.body);
     const id = randomUUID();
     const row = await db.queryOne(
-      'INSERT INTO channels (id, name, ota) VALUES ($1, $2, $3) RETURNING id, name, ota, created_at AS "createdAt"',
-      [id, input.name, input.ota]
+      'INSERT INTO channels (id, name, ota, commission_pct) VALUES ($1, $2, $3, $4) RETURNING id, name, ota, commission_pct AS "commissionPct", created_at AS "createdAt"',
+      [id, input.name, input.ota, input.commissionPct]
     );
-    return reply.code(201).send(row);
+    return reply.code(201).send({ ...(row as Record<string, unknown>), commissionPct: input.commissionPct });
   });
 
-  app.get('/channels', async () => cast(await db.query('SELECT id, name, ota, created_at AS "createdAt" FROM channels ORDER BY created_at')));
+  app.get('/channels', async () =>
+    cast(await db.query('SELECT id, name, ota, commission_pct AS "commissionPct", created_at AS "createdAt" FROM channels ORDER BY created_at'))
+  );
+
+  app.patch<{ Params: { id: string }; Body: unknown }>('/channels/:id', async (request) => {
+    const input = z.object({ commissionPct: z.coerce.number().min(0).max(100).optional() }).parse(request.body ?? {});
+    const channel = await requireChannel(request.params.id);
+    const row = await db.queryOne(
+      'UPDATE channels SET commission_pct = COALESCE($2, commission_pct) WHERE id = $1 RETURNING id, name, ota, commission_pct AS "commissionPct"',
+      [channel.id, input.commissionPct ?? null]
+    );
+    return { ...(row as Record<string, unknown>), commissionPct: input.commissionPct ?? Number(row?.commissionPct) };
+  });
 
   app.post<{ Body: unknown }>('/listings', async (request, reply) => {
     const input = listingInput.parse(request.body);
@@ -140,12 +156,51 @@ export function buildApp(pms: PmsClient, db: Db): FastifyInstance {
     });
 
     await db.query('INSERT INTO processed_external_codes (external_code) VALUES ($1) ON CONFLICT DO NOTHING', [input.externalCode]);
+    const amountCents = input.amountCents ?? 0;
+    const commissionCents = Math.round((amountCents * Number(channel.commission_pct ?? 0)) / 100);
+    await db.query(
+      `INSERT INTO channel_bookings
+         (id, channel_id, hotel_id, external_code, pms_code, check_in, check_out, amount_cents, commission_pct, commission_cents)
+       VALUES ($1, $2, $3, $4, $5, $6::date, $7::date, $8, $9, $10)
+       ON CONFLICT (external_code) DO NOTHING`,
+      [randomUUID(), channel.id, input.hotelId, input.externalCode, reservation.code, input.checkIn, input.checkOut, amountCents, channel.commission_pct ?? 0, commissionCents]
+    );
     return reply.code(201).send({
       status: 'created',
       otaReference: input.externalCode,
       pmsReservationCode: reservation.code,
-      channel: channel.name
+      channel: channel.name,
+      commissionCents
     });
+  });
+
+  app.get<{ Params: { channelId: string }; Querystring: unknown }>('/channels/:channelId/commissions', async (request) => {
+    const query = z.object({ from: isoDate, to: isoDate }).parse(request.query ?? {});
+    const channel = await requireChannel(request.params.channelId);
+    const rows = await db.query(
+      `SELECT external_code, pms_code, check_in, check_out, amount_cents, commission_cents, created_at
+       FROM channel_bookings
+       WHERE channel_id = $1 AND check_in >= $2::date AND check_in <= $3::date
+       ORDER BY check_in`,
+      [channel.id, query.from, query.to]
+    );
+    const bookings = cast<{ external_code: string; pms_code: string | null; check_in: string; check_out: string; amount_cents: number; commission_cents: number; created_at: string }>(rows);
+    const amountCents = bookings.reduce((acc, b) => acc + b.amount_cents, 0);
+    const commissionCents = bookings.reduce((acc, b) => acc + b.commission_cents, 0);
+    return {
+      channelId: channel.id,
+      channelName: channel.name,
+      commissionPct: Number(channel.commission_pct ?? 0),
+      bookings: bookings.map((b) => ({
+        externalCode: b.external_code,
+        pmsCode: b.pms_code,
+        checkIn: b.check_in,
+        checkOut: b.check_out,
+        amountCents: b.amount_cents,
+        commissionCents: b.commission_cents
+      })),
+      totals: { bookings: bookings.length, amountCents, commissionCents }
+    };
   });
 
   app.get<{ Params: { channelId: string } }>('/channels/:channelId/ical.ics', async (request, reply) => {
