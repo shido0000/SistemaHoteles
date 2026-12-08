@@ -232,8 +232,13 @@ export async function registerReservationRoutes(app: FastifyInstance, db: Db): P
   app.get<{ Params: { code: string } }>('/reservations/:code', async (request) => {
     const reservation = await requireReservation(db, request.params.code);
     const charges = await db.query('SELECT * FROM reservation_charges WHERE reservation_id = $1 ORDER BY posted_at', [reservation.id]);
+    const paymentsRow = await db.queryOne<{ total: string }>(
+      "SELECT COALESCE(SUM(amount_cents), 0) AS total FROM reservation_payments WHERE reservation_id = $1 AND status = 'received'",
+      [reservation.id]
+    );
     return {
       ...serializeReservation(reservation),
+      paymentsCents: Number(paymentsRow?.total ?? 0),
       charges: cast<{ id: string; description: string; amount_cents: number; posted_at: string }>(charges).map((c) => ({
         id: c.id,
         description: c.description,

@@ -28,7 +28,36 @@ export function buildSesPayload(input: {
   };
 }
 
-export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClient): Promise<void> {
+interface FolioReservation {
+  code: string;
+  hotelId: string;
+  guestId: string;
+  status: string;
+  totalCents: number;
+  currency: string;
+  paymentsCents?: number;
+  charges?: Array<{ amountCents: number }>;
+}
+
+interface GuestRecord {
+  email?: string | null;
+  first_name?: string;
+  last_name?: string;
+}
+
+interface PaymentIntent {
+  id: string;
+  status: string;
+}
+
+async function folioBalance(pms: PmsClient, code: string): Promise<{ reservation: FolioReservation; balanceCents: number }> {
+  const reservation = await pms.request<FolioReservation>('GET', `/reservations/${code}`);
+  const chargesCents = (reservation.charges ?? []).reduce((acc, c) => acc + c.amountCents, 0);
+  const balanceCents = reservation.totalCents + chargesCents - (reservation.paymentsCents ?? 0);
+  return { reservation, balanceCents };
+}
+
+export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClient, paymentsBaseUrl?: string): Promise<void> {
   app.post<{ Body: unknown }>('/checkins', async (request, reply) => {
     const input = z.object({ reservationCode: z.string().min(1) }).parse(request.body);
     const reservation = await pms.request<Record<string, unknown>>('GET', `/reservations/${input.reservationCode}`);
@@ -232,6 +261,69 @@ export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClien
     const result = await recognize(buffer);
     const fields = parseMrz(result.data.text);
     return { available: true, rawTextPreview: result.data.text.slice(0, 500), fields };
+  });
+
+  app.get<{ Params: { code: string } }>('/reservations/:code/checkout-summary', async (request) => {
+    const { reservation, balanceCents } = await folioBalance(pms, request.params.code);
+    if (reservation.status !== 'checked_in') {
+      throw ConflictError(`reservation ${request.params.code} is ${reservation.status}, not checked_in`);
+    }
+    const guest = await pms.request<GuestRecord>('GET', `/guests/${reservation.guestId}`).catch(() => ({}) as GuestRecord);
+    return {
+      code: reservation.code,
+      hotelId: reservation.hotelId,
+      guestName: [guest.first_name, guest.last_name].filter(Boolean).join(' ') || null,
+      totalCents: reservation.totalCents,
+      chargesCents: (reservation.charges ?? []).reduce((acc, c) => acc + c.amountCents, 0),
+      paymentsCents: reservation.paymentsCents ?? 0,
+      balanceCents,
+      currency: reservation.currency
+    };
+  });
+
+  app.post<{ Params: { code: string }; Body: unknown }>('/reservations/:code/self-checkout', async (request) => {
+    const input = z.object({ email: z.string().email() }).parse(request.body ?? {});
+    const { reservation, balanceCents } = await folioBalance(pms, request.params.code);
+    if (reservation.status !== 'checked_in') {
+      throw ConflictError(`reservation ${request.params.code} is ${reservation.status}, not checked_in`);
+    }
+    const guest = await pms.request<GuestRecord>('GET', `/guests/${reservation.guestId}`);
+    if (!guest.email || guest.email.toLowerCase() !== input.email.toLowerCase()) {
+      const err = new Error('email does not match the guest of this reservation') as Error & { statusCode?: number };
+      err.statusCode = 403;
+      throw err;
+    }
+
+    let paymentIntentId: string | null = null;
+    let paidCents = 0;
+    if (balanceCents > 0 && paymentsBaseUrl) {
+      const intent = (await fetch(`${paymentsBaseUrl}/intents`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          reservationCode: reservation.code,
+          hotelId: reservation.hotelId,
+          amountCents: balanceCents,
+          currency: reservation.currency ?? 'EUR'
+        })
+      }).then((r) => (r.ok ? (r.json() as Promise<PaymentIntent>) : null))) as PaymentIntent | null;
+      if (!intent) throw new Error('payment service unavailable');
+      const authorized = await fetch(`${paymentsBaseUrl}/intents/${intent.id}/authorize`, { method: 'POST' });
+      if (!authorized.ok) throw new Error('payment authorization failed');
+      const captured = await fetch(`${paymentsBaseUrl}/intents/${intent.id}/capture`, { method: 'POST' });
+      if (!captured.ok) throw new Error('payment capture failed');
+      paymentIntentId = intent.id;
+      paidCents = balanceCents;
+    }
+
+    await pms.request('POST', `/reservations/${reservation.code}/check-out`, {});
+    return {
+      code: reservation.code,
+      status: 'checked_out',
+      paidCents,
+      balanceCents: 0,
+      paymentIntentId
+    };
   });
 }
 

@@ -6,10 +6,11 @@ async function main(): Promise<void> {
     baseUrl: process.env.PMS_BASE_URL ?? 'http://localhost:3001',
     apiKey: process.env.PMS_API_KEY
   });
+  const paymentsBaseUrl = process.env.PAYMENTS_BASE_URL;
 
   await runService({
     name: 'checkin',
-    register: (app, db) => registerRoutes(app, db, pms)
+    register: (app, db) => registerRoutes(app, db, pms, paymentsBaseUrl)
   });
 }
 

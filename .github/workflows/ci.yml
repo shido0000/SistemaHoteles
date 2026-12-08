@@ -134,6 +134,8 @@ jobs:
         run: node scripts/smoke-n.js
       - name: Smoke Ronda O (dunning de crédito + posicionamiento en cadena + liquidación de comisiones OTA)
         run: node scripts/smoke-o.js
+      - name: Smoke Ronda P (self check-out con pago + vacaciones y ausencias)
+        run: node scripts/smoke-p.js
       - name: Print service logs on failure
         if: failure()
         run: |
