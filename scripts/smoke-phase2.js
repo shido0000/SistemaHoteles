@@ -82,9 +82,9 @@ async function main() {
   await api(PAYMENTS, 'POST', `/intents/${piId}/authorize`);
   const captured = await api(PAYMENTS, 'POST', `/intents/${piId}/capture`);
   assertEq(captured.json.status, 'captured', 'intent captured');
-  const folio = await api(PMS, 'GET', `/reservations/${code4}`);
-  assertEq(folio.json.charges.length, 1, 'capture posted charge to folio');
-  assertEq(folio.json.charges[0].amountCents, 30000, 'folio charge 300.00 EUR');
+  const folio = await api(PMS, 'GET', `/reservations/${code4}/folio`);
+  assertEq(folio.json.paymentsTotalCents, 30000, 'capture posted folio payment 300.00 EUR');
+  assertEq(folio.json.balanceCents, res4.json.totalCents - 30000, 'folio balance reflects captured payment');
 
   const refunded = await api(PAYMENTS, 'POST', `/intents/${piId}/refund`, { amountCents: 10000 });
   assertEq(refunded.json.intent.status, 'partially_refunded', 'partial refund 100.00 EUR');

@@ -1,6 +1,7 @@
 import { randomUUID, randomInt } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
+import { buildSesXml, submitSes } from './ses';
 import { cast, Db, PmsClient, ConflictError, NotFoundError } from '@sistema/service-kit';
 
 export function buildSesPayload(input: {
@@ -83,8 +84,52 @@ export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClien
        WHERE id = $8 RETURNING *`,
       [input.docType, input.docNumber, input.firstName, input.lastName, input.nationality, input.birthdate, JSON.stringify(sesPayload), checkin.id]
     );
+    try {
+      const xml = buildSesXml(
+        {
+          reservationCode: String(checkin.reservation_code),
+          checkInDate: String(reservation.checkIn),
+          docType: input.docType,
+          docNumber: input.docNumber,
+          firstName: input.firstName,
+          lastName: input.lastName,
+          nationality: input.nationality,
+          birthdate: input.birthdate
+        },
+        process.env.SES_HOTEL_CODE ?? String(checkin.hotel_id)
+      );
+      const result = await submitSes(xml);
+      await db.query('UPDATE online_checkins SET ses_receipt = $2, ses_mode = $3 WHERE id = $1', [checkin.id, result.receipt, result.mode]);
+    } catch {
+      await db.query("UPDATE online_checkins SET ses_status = 'error' WHERE id = $1", [checkin.id]);
+    }
     await pms.request('POST', `/reservations/${String(checkin.reservation_code)}/check-in`, {});
     return row;
+  });
+
+  app.post<{ Params: { token: string } }>('/checkins/:token/ses/submit', async (request) => {
+    const checkin = await db.queryOne('SELECT * FROM online_checkins WHERE token = $1', [request.params.token]);
+    if (!checkin) throw NotFoundError(`check-in ${request.params.token} not found`);
+    if (checkin.status !== 'completed') throw ConflictError('complete the check-in first');
+    const xml = buildSesXml(
+      {
+        reservationCode: String(checkin.reservation_code),
+        checkInDate: String(checkin.completed_at ?? new Date().toISOString()).slice(0, 10),
+        docType: String(checkin.doc_type ?? 'otro'),
+        docNumber: String(checkin.doc_number ?? ''),
+        firstName: String(checkin.doc_first_name ?? ''),
+        lastName: String(checkin.doc_last_name ?? ''),
+        nationality: String(checkin.doc_nationality ?? 'ES'),
+        birthdate: String(checkin.doc_birthdate ?? '1980-01-01')
+      },
+      process.env.SES_HOTEL_CODE ?? String(checkin.hotel_id)
+    );
+    const result = await submitSes(xml);
+    const row = await db.queryOne(
+      "UPDATE online_checkins SET ses_status = 'submitted', ses_receipt = $2, ses_mode = $3 WHERE id = $1 RETURNING id, reservation_code, ses_status, ses_receipt, ses_mode",
+      [checkin.id, result.receipt, result.mode]
+    );
+    return { checkin: row, mode: result.mode };
   });
 
   app.get<{ Params: { hotelId: string } }>('/hotels/:hotelId/travellers', async (request) => {

@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { PmsClient } from './pmsClient';
+import { buildIcs, parseIcs } from './ical';
+import { buildBookingXml } from './bookingXml';
 
 const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'expected YYYY-MM-DD');
 
@@ -52,7 +54,12 @@ interface Listing {
 export function buildApp(pms: PmsClient): FastifyInstance {
   const app = Fastify({ logger: false });
 
+  app.addContentTypeParser(['text/calendar', 'text/plain'], { parseAs: 'string' }, (_req, body, done) => {
+    done(null, body);
+  });
+
   const channels = new Map<string, Channel>();
+  const listings = new Map<string, Listing>();
   const processedExternalCodes = new Set<string>();
 
   app.get('/healthz', async () => ({
@@ -75,7 +82,9 @@ export function buildApp(pms: PmsClient): FastifyInstance {
     if (!channels.has(input.channelId)) {
       return reply.code(404).send({ error: 'not_found', message: `channel ${input.channelId} not found` });
     }
-    return reply.code(201).send({ id: randomUUID(), ...input });
+    const listing: Listing = { id: randomUUID(), ...input };
+    listings.set(listing.id, listing);
+    return reply.code(201).send(listing);
   });
 
   app.get('/listings', async () =>
@@ -119,6 +128,119 @@ export function buildApp(pms: PmsClient): FastifyInstance {
       pmsReservationCode: reservation.code,
       channel: channel.name
     });
+  });
+
+  app.get<{ Params: { channelId: string } }>('/channels/:channelId/ical.ics', async (request, reply) => {
+    const channel = channels.get(request.params.channelId);
+    if (!channel) return reply.code(404).send({ error: 'not_found', message: `channel ${request.params.channelId} not found` });
+    const channelListings = Array.from(listings.values()).filter((l) => l.channelId === channel.id);
+    if (channelListings.length === 0) {
+      return reply.code(404).send({ error: 'not_found', message: 'channel has no listings' });
+    }
+    const hotelId = channelListings[0].hotelId;
+    const reservations = await pms.request<Array<Record<string, unknown>>>('GET', `/hotels/${hotelId}/reservations`);
+    const guests = new Map<string, Record<string, unknown>>();
+    const events: Array<{ uid: string; summary: string; checkIn: string; checkOut: string; guestName?: string; guestEmail?: string }> = [];
+    for (const r of reservations) {
+      if (['cancelled', 'pending'].includes(String(r.status))) continue;
+      const guestId = String(r.guestId);
+      if (!guests.has(guestId)) {
+        guests.set(guestId, await pms.request<Record<string, unknown>>('GET', `/guests/${guestId}`).catch(() => ({})));
+      }
+      const guest = guests.get(guestId) ?? {};
+      events.push({
+        uid: `SH-${String(r.code)}@sistemahoteles`,
+        summary: String(r.code),
+        checkIn: String(r.checkIn),
+        checkOut: String(r.checkOut),
+        guestName: [guest.first_name, guest.last_name].filter(Boolean).join(' ') || undefined,
+        guestEmail: guest.email ? String(guest.email) : undefined
+      });
+    }
+    reply.header('content-type', 'text/calendar; charset=utf-8');
+    return buildIcs(channel.name, events);
+  });
+
+  app.post<{ Params: { channelId: string }; Body: unknown }>('/channels/:channelId/ical/import', async (request, reply) => {
+    const channel = channels.get(request.params.channelId);
+    if (!channel) return reply.code(404).send({ error: 'not_found', message: `channel ${request.params.channelId} not found` });
+    const channelListings = Array.from(listings.values()).filter((l) => l.channelId === channel.id);
+    if (channelListings.length === 0) {
+      return reply.code(404).send({ error: 'not_found', message: 'channel has no listings' });
+    }
+    const listing = channelListings[0];
+    const body = typeof request.body === 'string' ? request.body : '';
+    const events = parseIcs(body);
+    const created: string[] = [];
+    const skipped: string[] = [];
+    for (const event of events) {
+      if (processedExternalCodes.has(event.uid)) {
+        skipped.push(event.uid);
+        continue;
+      }
+      const email = event.guestEmail ?? `${event.uid.replace(/[^a-zA-Z0-9]/g, '').slice(0, 20) || 'icalguest'}@import.airbnb`;
+      const guest = await pms.request<{ id: string }>('POST', `/hotels/${listing.hotelId}/guests`, {
+        email,
+        firstName: event.summary.split(' ')[0] ?? 'Airbnb',
+        lastName: 'Guest',
+        language: 'en'
+      });
+      const reservation = await pms.request<{ code: string }>('POST', `/hotels/${listing.hotelId}/reservations`, {
+        guestId: guest.id,
+        roomTypeId: listing.roomTypeId,
+        checkIn: event.checkIn,
+        checkOut: event.checkOut,
+        adults: 2,
+        children: 0,
+        channel: 'airbnb'
+      });
+      processedExternalCodes.add(event.uid);
+      created.push(reservation.code);
+    }
+    reply.code(200);
+    return { imported: created.length, created, skipped };
+  });
+
+  app.post<{ Params: { channelId: string }; Body: unknown }>('/channels/:channelId/push-availability', async (request, reply) => {
+    const channel = channels.get(request.params.channelId);
+    if (!channel) return reply.code(404).send({ error: 'not_found', message: `channel ${request.params.channelId} not found` });
+    const input = z
+      .object({
+        hotelId: z.string().uuid(),
+        roomTypeId: z.string().uuid(),
+        hotelCode: z.string().min(1),
+        roomTypeCode: z.string().min(1),
+        days: z
+          .array(
+            z.object({
+              date: isoDate,
+              available: z.coerce.number().int().min(0),
+              priceCents: z.coerce.number().int().min(0).nullable().default(null),
+              minStay: z.coerce.number().int().min(1).optional(),
+              closed: z.boolean().default(false)
+            })
+          )
+          .min(1)
+      })
+      .parse(request.body);
+    const xml = buildBookingXml(
+      input.hotelCode,
+      input.roomTypeCode,
+      input.days.map((d) => ({ ...d, roomTypeId: input.roomTypeId }))
+    );
+    const endpoint = process.env.BOOKING_XML_ENDPOINT;
+    if (!endpoint) {
+      return { mode: 'mock', days: input.days.length, xmlBytes: Buffer.byteLength(xml) };
+    }
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'content-type': 'application/xml; charset=utf-8' },
+      body: xml
+    });
+    if (!res.ok) {
+      return reply.code(502).send({ error: 'channel_error', message: `booking xml endpoint ${res.status}` });
+    }
+    return { mode: 'real', days: input.days.length, response: (await res.text()).slice(0, 300) };
   });
 
   app.setErrorHandler((error, request, reply) => {

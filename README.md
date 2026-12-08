@@ -180,9 +180,17 @@ NPS, chat huésped-recepción y upsells desde la app de huésped.
 10. ✅ Ronda 2: depósitos y prepagos (`POST /deposits` cobra con PSP mock, registra el pago en el folio, permite devoluciones parciales; balance en `GET /reservations/:code/folio`), BI consolidado de cadena (`GET /chain/kpis` con comparativa por hotel), chat huésped–recepción (`/reservations/:code/chat` en messaging) y upsells con cargo al folio desde la app de huésped (`/hotels/:id/upsells`), campañas CRM por segmento con filtro de consentimiento marketing + encuestas NPS (`/surveys/nps`, `GET /hotels/:id/nps`).
 11. ✅ Ronda 3: mantenimiento preventivo ejecutable (`POST /hotels/:id/preventive-plans/run` genera órdenes de trabajo y reprograma), cliente global de cadena (`parties` + `GET /parties/:id` con estancias de toda la cadena, loyalty consolidado `GET /loyalty/consolidated?email=`), y PWA del panel (manifest + service worker).
 
-## Pendiente — integraciones reales (bloque 1)
+12. ✅ Bloque 1 — integraciones reales (protocolo completo, activables por variables de entorno con modo simulación): [docs/integrations.md](docs/integrations.md)
+    - **Pagos**: Redsys con firma oficial `HMAC_SHA256_V1` (derivación 3DES del pedido), notificaciones verificadas e idempotentes, 3-D Secure (hosted) y captura automática al folio; Stripe PaymentIntents con webhooks firmados (tolerancia 300 s).
+    - **Fiscal**: Verifactu real (SOAP `RegFactuSistemaFacturacion`, encadenamiento de huellas, mTLS con certificado AEAT) y SES.Hospedajes (XML SCES con certificado, recibo `NumeroComunicacion`).
+    - **Mensajería**: WhatsApp Business Cloud API y Twilio SMS reales al enviar plantillas (`sent` vs `sent_mock`).
+    - **Distribución**: iCal de Airbnb (export/import con dedupe por UID) y push de disponibilidad Booking.com XML (AVASTAY/AVA).
+    - **Cerraduras/BMS**: Salto Space y ASSA ABLOY (credenciales PIN temporales), BMS Zennio/KNX (modos comfort/eco/unoccupied/off).
 
-Conversión de los módulos mock en producto certificado: conector Redsys/Stripe con 3-D Secure,
-Verifactu real contra AEAT con certificado electrónico, envío real del libro de viajeros
-(SES.Hospedajes / Ertzaintza-Mossos), WhatsApp Business API + Twilio SMS, distribución
-SiteMinder/Booking.com XML + iCal de Airbnb, y cerraduras/BMS reales (ASSA ABLOY, Salto, Zennio/KNX).
+## Pendiente — credenciales de producción
+
+Los conectores del bloque 1 ya hablan los protocolos reales; para el paso a producción solo
+hace falta configurar credenciales y certificados (ver [docs/integrations.md](docs/integrations.md)):
+`REDSYS_SECRET_KEY`, `STRIPE_SECRET_KEY`/`STRIPE_WEBHOOK_SECRET`, `VERIFACTU_*` (certificado AEAT),
+`SES_HOSPEDAJES_*` (certificado Guardia Civil), `WHATSAPP_*`/`TWILIO_*`, `BOOKING_XML_ENDPOINT`,
+`SALTO_*`/`ASSA_*` y `BMS_ENDPOINT`.
