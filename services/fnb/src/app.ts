@@ -180,4 +180,101 @@ export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClien
       return { ingredient: r.ingredient, unit: r.unit, inQty, outQty, wasteQty, onHand: inQty - outQty - wasteQty };
     });
   });
+
+  app.post<{ Params: { hotelId: string }; Body: unknown }>('/hotels/:hotelId/suppliers', async (request, reply) => {
+    const input = z
+      .object({ name: z.string().min(1).max(120), taxId: z.string().max(32).optional(), email: z.string().email().optional() })
+      .parse(request.body ?? {});
+    const id = randomUUID();
+    const row = await db.queryOne(
+      'INSERT INTO suppliers (id, hotel_id, name, tax_id, email) VALUES ($1, $2, $3, $4, $5) RETURNING *',
+      [id, request.params.hotelId, input.name, input.taxId ?? null, input.email ?? null]
+    );
+    reply.code(201);
+    return row;
+  });
+
+  app.get<{ Params: { hotelId: string } }>('/hotels/:hotelId/suppliers', async (request) => {
+    return cast(await db.query('SELECT * FROM suppliers WHERE hotel_id = $1 ORDER BY name', [request.params.hotelId]));
+  });
+
+  app.post<{ Params: { hotelId: string }; Body: unknown }>('/hotels/:hotelId/purchase-orders', async (request, reply) => {
+    const input = z
+      .object({
+        supplierId: z.string().uuid(),
+        lines: z
+          .array(
+            z.object({
+              ingredient: z.string().min(1),
+              qty: z.coerce.number().positive(),
+              unit: z.string().min(1),
+              unitCostCents: z.coerce.number().int().min(0).default(0)
+            })
+          )
+          .min(1)
+          .max(100)
+      })
+      .parse(request.body ?? {});
+    const supplier = await db.queryOne('SELECT * FROM suppliers WHERE id = $1 AND hotel_id = $2', [
+      input.supplierId,
+      request.params.hotelId
+    ]);
+    if (!supplier) throw NotFoundError(`supplier ${input.supplierId} not found`);
+    const total = input.lines.reduce((acc, l) => acc + Math.round(l.qty) * l.unitCostCents, 0);
+    const result = await db.transaction(async (tx) => {
+      const id = randomUUID();
+      const po = await tx.queryOne(
+        "INSERT INTO purchase_orders (id, hotel_id, supplier_id, status, total_cents) VALUES ($1, $2, $3, 'sent', $4) RETURNING *",
+        [id, request.params.hotelId, input.supplierId, total]
+      );
+      for (const line of input.lines) {
+        await tx.query('INSERT INTO purchase_order_lines (id, po_id, ingredient, qty, unit, unit_cost_cents) VALUES ($1, $2, $3, $4, $5, $6)', [
+          randomUUID(), id, line.ingredient, line.qty, line.unit, line.unitCostCents
+        ]);
+      }
+      return po;
+    });
+    reply.code(201);
+    return { ...(result as Record<string, unknown>), lines: input.lines.length };
+  });
+
+  app.get<{ Params: { hotelId: string } }>('/hotels/:hotelId/purchase-orders', async (request) => {
+    return cast(
+      await db.query(
+        `SELECT po.*, s.name AS supplier_name,
+                (SELECT COUNT(*) FROM purchase_order_lines l WHERE l.po_id = po.id) AS line_count
+         FROM purchase_orders po JOIN suppliers s ON s.id = po.supplier_id
+         WHERE po.hotel_id = $1 ORDER BY po.created_at DESC`,
+        [request.params.hotelId]
+      )
+    );
+  });
+
+  app.get<{ Params: { id: string } }>('/purchase-orders/:id', async (request) => {
+    const po = await db.queryOne(
+      `SELECT po.*, s.name AS supplier_name FROM purchase_orders po JOIN suppliers s ON s.id = po.supplier_id WHERE po.id = $1`,
+      [request.params.id]
+    );
+    if (!po) throw NotFoundError(`purchase order ${request.params.id} not found`);
+    const lines = await db.query('SELECT * FROM purchase_order_lines WHERE po_id = $1 ORDER BY ingredient', [request.params.id]);
+    return { ...po, lines };
+  });
+
+  app.post<{ Params: { id: string } }>('/purchase-orders/:id/receive', async (request) => {
+    const po = await db.queryOne('SELECT * FROM purchase_orders WHERE id = $1', [request.params.id]);
+    if (!po) throw NotFoundError(`purchase order ${request.params.id} not found`);
+    if (po.status === 'received') throw ConflictError('purchase order already received');
+    if (po.status !== 'sent') throw ConflictError(`purchase order is ${String(po.status)}`);
+    const lines = await db.query('SELECT * FROM purchase_order_lines WHERE po_id = $1', [request.params.id]);
+    await db.transaction(async (tx) => {
+      for (const line of cast<{ ingredient: string; qty: string; unit: string; unit_cost_cents: number }>(lines)) {
+        await tx.query(
+          "INSERT INTO stock_movements (id, hotel_id, ingredient, qty, unit, type, unit_cost_cents) VALUES ($1, $2, $3, $4, $5, 'in', $6)",
+          [randomUUID(), po.hotel_id, line.ingredient, line.qty, line.unit, line.unit_cost_cents]
+        );
+      }
+      await tx.query("UPDATE purchase_orders SET status = 'received', received_at = now() WHERE id = $1", [po.id]);
+    });
+    return { id: po.id, status: 'received', linesReceived: lines.length, totalCents: Number(po.total_cents) };
+  });
 }

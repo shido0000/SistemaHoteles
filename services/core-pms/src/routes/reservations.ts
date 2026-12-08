@@ -10,6 +10,7 @@ import {
   hasAvailability
 } from '@sistema/shared';
 import type { Db, QueryRow } from '../db';
+import { assertCorporateAccount, corporateExposureCents } from './corporate';
 
 const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'expected YYYY-MM-DD');
 
@@ -23,7 +24,8 @@ const reservationInput = z.object({
   children: z.coerce.number().int().min(0).default(0),
   channel: z
     .enum(['direct', 'booking_com', 'expedia', 'airbnb', 'gds', 'corporate', 'walk_in', 'group'])
-    .default('direct')
+    .default('direct'),
+  corporateAccountId: z.string().uuid().optional()
 });
 
 const chargeInput = z.object({
@@ -67,6 +69,8 @@ export function serializeReservation(row: QueryRow) {
     totalCents: row.total_cents,
     currency: row.currency,
     roomId: row.room_id,
+    corporateAccountId: row.corporate_account_id ?? null,
+    groupBlockId: row.group_block_id ?? null,
     createdAt: row.created_at
   };
 }
@@ -143,9 +147,23 @@ export async function registerReservationRoutes(app: FastifyInstance, db: Db): P
     await assertAvailability(db, request.params.hotelId, input.roomTypeId, input.checkIn, input.checkOut);
     const quote = quoteStay(ratePlan.base_price_cents as number, input.checkIn, input.checkOut, 'EUR');
 
+    let totalCents = quote.subtotalCents;
+    if (input.corporateAccountId) {
+      const account = await assertCorporateAccount(db, request.params.hotelId, input.corporateAccountId);
+      totalCents = Math.round((totalCents * (100 - Number(account.discount_pct))) / 100);
+      if (account.credit_limit_cents !== null) {
+        const exposure = await corporateExposureCents(db, input.corporateAccountId);
+        if (exposure + totalCents > Number(account.credit_limit_cents)) {
+          throw ConflictError(
+            `corporate credit limit exceeded (exposure ${exposure} + ${totalCents} > limit ${String(account.credit_limit_cents)})`
+          );
+        }
+      }
+    }
+
     const row = await db.queryOne(
-      `INSERT INTO reservations (id, hotel_id, code, guest_id, room_type_id, rate_plan_id, channel, status, check_in, check_out, adults, children, total_cents, currency)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, 'confirmed', $8::date, $9::date, $10, $11, $12, $13) RETURNING *`,
+      `INSERT INTO reservations (id, hotel_id, code, guest_id, room_type_id, rate_plan_id, channel, status, check_in, check_out, adults, children, total_cents, currency, corporate_account_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, 'confirmed', $8::date, $9::date, $10, $11, $12, $13, $14) RETURNING *`,
       [
         randomUUID(),
         request.params.hotelId,
@@ -158,8 +176,9 @@ export async function registerReservationRoutes(app: FastifyInstance, db: Db): P
         input.checkOut,
         input.adults,
         input.children,
-        quote.subtotalCents,
-        quote.currency
+        totalCents,
+        quote.currency,
+        input.corporateAccountId ?? null
       ]
     );
     const reservation = row as QueryRow;
@@ -239,20 +258,53 @@ export async function registerReservationRoutes(app: FastifyInstance, db: Db): P
     return serializeReservation(row as QueryRow);
   });
 
-  app.post<{ Params: { code: string } }>('/reservations/:code/check-out', async (request) => {
+  app.post<{ Params: { code: string }; Body: unknown }>('/reservations/:code/check-out', async (request) => {
     const reservation = await requireReservation(db, request.params.code);
     if (reservation.status !== 'checked_in') {
       throw ConflictError(`reservation ${request.params.code} is ${String(reservation.status)}, not checked_in`);
+    }
+    const body = (request.body ?? {}) as { routeToMaster?: boolean };
+    if (body.routeToMaster && !reservation.group_block_id) {
+      throw ValidationError('reservation has no group block; cannot route folio to a master account');
     }
     const row = await db.queryOne("UPDATE reservations SET status = 'checked_out' WHERE id = $1 RETURNING *", [reservation.id]);
     if (reservation.room_id) {
       await db.query("UPDATE rooms SET status = 'dirty' WHERE id = $1", [reservation.room_id]);
     }
+    let routedCents = 0;
+    if (body.routeToMaster && reservation.group_block_id) {
+      const chargesRow = await db.queryOne<{ total: string }>(
+        'SELECT COALESCE(SUM(amount_cents), 0) AS total FROM reservation_charges WHERE reservation_id = $1',
+        [reservation.id]
+      );
+      const paymentsRow = await db.queryOne<{ total: string }>(
+        "SELECT COALESCE(SUM(amount_cents), 0) AS total FROM reservation_payments WHERE reservation_id = $1 AND status = 'received'",
+        [reservation.id]
+      );
+      routedCents =
+        Number(reservation.total_cents) + Number(chargesRow?.total ?? 0) - Number(paymentsRow?.total ?? 0);
+      if (routedCents > 0) {
+        await db.query(
+          "INSERT INTO master_folio_charges (id, block_id, reservation_id, description, amount_cents, kind) VALUES ($1, $2, $3, $4, $5, 'charge')",
+          [randomUUID(), reservation.group_block_id, reservation.id, `Folio ${String(reservation.code)}`, routedCents]
+        );
+        await db.query(
+          "INSERT INTO reservation_payments (id, reservation_id, amount_cents, method, status) VALUES ($1, $2, $3, 'master_folio', 'routed')",
+          [randomUUID(), reservation.id, routedCents]
+        );
+        await recordEvent(db, 'folio.routed_to_master', {
+          reservationId: reservation.id,
+          code: reservation.code,
+          blockId: reservation.group_block_id,
+          amountCents: routedCents
+        });
+      }
+    }
     await recordEvent(db, 'reservation.checked_out', {
       ...reservationEventData(row as QueryRow),
       roomId: reservation.room_id
     });
-    return serializeReservation(row as QueryRow);
+    return { ...serializeReservation(row as QueryRow), routedToMasterCents: routedCents };
   });
 
   app.post<{ Params: { code: string }; Body: unknown }>('/reservations/:code/cancel', async (request) => {

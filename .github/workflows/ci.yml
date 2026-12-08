@@ -112,6 +112,8 @@ jobs:
         run: node scripts/smoke-abc.js
       - name: Smoke Ronda D (tape chart + asignación + bloques grupales + rooming list + lista de espera + promocodes)
         run: node scripts/smoke-d.js
+      - name: Smoke Ronda E (cuentas corporativas + master folio + AR aging + auto-release + compras)
+        run: node scripts/smoke-e.js
       - name: Print service logs on failure
         if: failure()
         run: |
