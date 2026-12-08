@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import { cast, Db, type QueryRow } from '@sistema/service-kit';
+import { cast, Db, ValidationError, type QueryRow } from '@sistema/service-kit';
 import { PmsClient } from './pmsClient';
 import { buildIcs, parseIcs } from './ical';
 import { buildBookingXml } from './bookingXml';
@@ -178,15 +178,16 @@ export function buildApp(pms: PmsClient, db: Db): FastifyInstance {
     const query = z.object({ from: isoDate, to: isoDate }).parse(request.query ?? {});
     const channel = await requireChannel(request.params.channelId);
     const rows = await db.query(
-      `SELECT external_code, pms_code, check_in, check_out, amount_cents, commission_cents, created_at
+      `SELECT external_code, pms_code, check_in, check_out, amount_cents, commission_cents, settled_at, created_at
        FROM channel_bookings
        WHERE channel_id = $1 AND check_in >= $2::date AND check_in <= $3::date
        ORDER BY check_in`,
       [channel.id, query.from, query.to]
     );
-    const bookings = cast<{ external_code: string; pms_code: string | null; check_in: string; check_out: string; amount_cents: number; commission_cents: number; created_at: string }>(rows);
+    const bookings = cast<{ external_code: string; pms_code: string | null; check_in: string; check_out: string; amount_cents: number; commission_cents: number; settled_at: string | null; created_at: string }>(rows);
     const amountCents = bookings.reduce((acc, b) => acc + b.amount_cents, 0);
     const commissionCents = bookings.reduce((acc, b) => acc + b.commission_cents, 0);
+    const unsettledCommissionCents = bookings.filter((b) => !b.settled_at).reduce((acc, b) => acc + b.commission_cents, 0);
     return {
       channelId: channel.id,
       channelName: channel.name,
@@ -197,9 +198,32 @@ export function buildApp(pms: PmsClient, db: Db): FastifyInstance {
         checkIn: b.check_in,
         checkOut: b.check_out,
         amountCents: b.amount_cents,
-        commissionCents: b.commission_cents
+        commissionCents: b.commission_cents,
+        settledAt: b.settled_at
       })),
-      totals: { bookings: bookings.length, amountCents, commissionCents }
+      totals: { bookings: bookings.length, amountCents, commissionCents, unsettledCommissionCents }
+    };
+  });
+
+  app.post<{ Params: { channelId: string }; Body: unknown }>('/channels/:channelId/commissions/settle', async (request) => {
+    const input = z
+      .object({ from: isoDate, to: isoDate })
+      .parse(request.body ?? {});
+    if (input.to < input.from) throw ValidationError('to must be on or after from');
+    const channel = await requireChannel(request.params.channelId);
+    const rows = await db.query(
+      `UPDATE channel_bookings
+       SET settled_at = now()
+       WHERE channel_id = $1 AND settled_at IS NULL AND check_in >= $2::date AND check_in <= $3::date
+       RETURNING commission_cents`,
+      [channel.id, input.from, input.to]
+    );
+    const settled = cast<{ commission_cents: number }>(rows);
+    return {
+      channelId: channel.id,
+      channelName: channel.name,
+      settledCount: settled.length,
+      settledCommissionCents: settled.reduce((acc, b) => acc + b.commission_cents, 0)
     };
   });
 

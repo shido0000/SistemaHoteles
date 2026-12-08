@@ -1,0 +1,1 @@
+ALTER TABLE channel_bookings ADD COLUMN IF NOT EXISTS settled_at TIMESTAMPTZ;

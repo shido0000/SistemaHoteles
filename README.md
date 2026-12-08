@@ -210,6 +210,8 @@ NPS, chat huésped-recepción y upsells desde la app de huésped.
 
 24. ✅ Ronda N — fiscalidad anual, cobros anticipados y BI: **modelo 390** resumen anual de IVA (`GET /hotels/:id/iva/390?year` con casillas 01/03 por trimestre, totales anuales, agregación por serie y recuento de facturas/rectificativas, más export CSV `GET /hotels/:id/iva/390/:year/export`), **depósito con enlace de pago en la reserva** (`POST /bookings` de booking-engine acepta `depositPct` y crea el payment intent en payments por el porcentaje del total neto tras descuentos; sin `depositPct` no se crea) y **curva de precios vs compset** en el Dashboard del panel (SVG del precio medio de mercado frente a nuestra tarifa media, junto a la tabla por canal).
 
+25. ✅ Ronda O — control de crédito, cadena y liquidaciones: **dunning automático de cuentas corporativas** (`POST /hotels/:id/corporate/ar-reminders/run` con niveles 1/2/3 según antigüedad de la deuda 31-60/61-90/90+ días, dedupe de recordatorios pendientes, `GET .../ar-reminders` y `POST /corporate/ar-reminders/:id/send`; refactor del AR aging a helper compartido), **posicionamiento en cadena** (`GET /chain/position/:hotelId?from&to` en BI: ranking por RevPAR, puesto del hotel e índice RevPAR frente a la media de la cadena, reutilizando la agregación de `/chain/kpis`) y **liquidación de comisiones OTA** (channel-manager: informe de comisiones con desglose pendiente/liquidado y `POST /channels/:id/commissions/settle` que marca las reservas del período como liquidadas con `settled_at`).
+
 ## Pendiente — credenciales de producción
 
 Los conectores del bloque 1 ya hablan los protocolos reales; para el paso a producción solo
