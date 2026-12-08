@@ -192,6 +192,189 @@ export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClien
     return { hotelId: request.params.hotelId, from: query.from, to: query.to, ...usaliSummary(departments) };
   });
 
+  function quarterRange(year: number, quarter: number): { from: string; toExclusive: string } {
+    const startMonth = (quarter - 1) * 3 + 1;
+    const from = `${year}-${String(startMonth).padStart(2, '0')}-01`;
+    const endMonth = startMonth + 3;
+    const endYear = endMonth > 12 ? year + 1 : year;
+    const normMonth = ((endMonth - 1) % 12) + 1;
+    const toExclusive = `${endYear}-${String(normMonth).padStart(2, '0')}-01`;
+    return { from, toExclusive };
+  }
+
+  app.get<{ Params: { hotelId: string }; Querystring: unknown }>('/hotels/:hotelId/iva/303', async (request) => {
+    const query = z
+      .object({ year: z.coerce.number().int().min(2000).max(2100), quarter: z.coerce.number().int().min(1).max(4) })
+      .parse(request.query);
+    const { from, toExclusive } = quarterRange(query.year, query.quarter);
+    const rows = await db.query(
+      `SELECT kind, series, number, reservation_code, issued_at, base_cents, iva_cents, ieet_cents, total_cents
+       FROM invoices
+       WHERE hotel_id = $1 AND status IN ('issued', 'rectified')
+         AND issued_at >= $2::timestamptz AND issued_at < $3::timestamptz
+       ORDER BY issued_at`,
+      [request.params.hotelId, from, toExclusive]
+    );
+    const list = cast<{
+      kind: string;
+      series: string;
+      number: string;
+      reservation_code: string;
+      base_cents: number | string;
+      iva_cents: number | string;
+      ieet_cents: number | string;
+      total_cents: number | string;
+    }>(rows);
+    let baseCents = 0;
+    let ivaCentsTotal = 0;
+    let ieetWithheldCents = 0;
+    let invoiceCount = 0;
+    let rectificationCount = 0;
+    const seriesMap = new Map<string, { baseCents: number; ivaCents: number; totalCents: number; count: number }>();
+    for (const inv of list) {
+      const base = Number(inv.base_cents);
+      const iva = Number(inv.iva_cents);
+      const total = Number(inv.total_cents);
+      baseCents += base;
+      ivaCentsTotal += iva;
+      ieetWithheldCents += Number(inv.ieet_cents);
+      if (inv.kind === 'rectification') rectificationCount += 1;
+      else invoiceCount += 1;
+      const agg = seriesMap.get(inv.series) ?? { baseCents: 0, ivaCents: 0, totalCents: 0, count: 0 };
+      agg.baseCents += base;
+      agg.ivaCents += iva;
+      agg.totalCents += total;
+      agg.count += 1;
+      seriesMap.set(inv.series, agg);
+    }
+    return {
+      hotelId: request.params.hotelId,
+      model: '303',
+      year: query.year,
+      quarter: query.quarter,
+      period: { from, to: toExclusive },
+      casilla01BaseCents: baseCents,
+      casilla03CuotaCents: ivaCentsTotal,
+      totalResultadoCents: baseCents + ivaCentsTotal,
+      invoiceCount,
+      rectificationCount,
+      ieetWithheldCents,
+      modelo216Note: ieetWithheldCents > 0 ? 'IEET retenido a declarar en modelo 216 del trimestre' : null,
+      bySeries: Array.from(seriesMap.entries())
+        .map(([series, agg]) => ({ series, ...agg }))
+        .sort((a, b) => a.series.localeCompare(b.series))
+    };
+  });
+
+  app.get<{ Params: { hotelId: string; year: string; quarter: string } }>(
+    '/hotels/:hotelId/iva/303/:year/:quarter/export',
+    async (request, reply) => {
+      const params = z
+        .object({
+          year: z.coerce.number().int().min(2000).max(2100),
+          quarter: z.coerce.number().int().min(1).max(4)
+        })
+        .parse(request.params);
+      const { from, toExclusive } = quarterRange(params.year, params.quarter);
+      const rows = await db.query(
+        `SELECT series, number, issued_at, reservation_code, kind, base_cents, iva_cents, total_cents
+         FROM invoices
+         WHERE hotel_id = $1 AND status IN ('issued', 'rectified')
+           AND issued_at >= $2::timestamptz AND issued_at < $3::timestamptz
+         ORDER BY issued_at`,
+        [request.params.hotelId, from, toExclusive]
+      );
+      const lines = ['serie;numero;fecha;reserva;tipo;base_cents;iva_cents;total_cents'];
+      for (const inv of cast<{
+        series: string;
+        number: string;
+        issued_at: string;
+        reservation_code: string;
+        kind: string;
+        base_cents: number | string;
+        iva_cents: number | string;
+        total_cents: number | string;
+      }>(rows)) {
+        lines.push(
+          [
+            inv.series,
+            inv.number,
+            new Date(inv.issued_at).toISOString().slice(0, 10),
+            inv.reservation_code,
+            inv.kind,
+            Number(inv.base_cents),
+            Number(inv.iva_cents),
+            Number(inv.total_cents)
+          ].join(';')
+        );
+      }
+      reply.header('content-type', 'text/csv; charset=utf-8');
+      reply.header('content-disposition', `attachment; filename="303-${params.year}-Q${params.quarter}.csv"`);
+      return lines.join('\n');
+    }
+  );
+
+  app.get<{ Params: { hotelId: string }; Querystring: unknown }>('/hotels/:hotelId/fiscal-close', async (request) => {
+    const query = z.object({ year: z.coerce.number().int().min(2000).max(2100) }).parse(request.query);
+    const from = `${query.year}-01-01`;
+    const to = `${query.year}-12-31`;
+    const journal = await db.query(
+      `SELECT department,
+              SUM(revenue_cents) AS revenue_cents,
+              SUM(cost_cents) AS cost_cents
+       FROM journal_entries
+       WHERE hotel_id = $1 AND entry_date >= $2::date AND entry_date <= $3::date
+       GROUP BY department ORDER BY department`,
+      [request.params.hotelId, from, to]
+    );
+    const departments = cast<{ department: string; revenue_cents: string; cost_cents: string }>(journal).map((r) => ({
+      department: r.department,
+      revenueCents: Number(r.revenue_cents),
+      costCents: Number(r.cost_cents),
+      grossOperatingCents: Number(r.revenue_cents) - Number(r.cost_cents)
+    }));
+    const gopCents = departments.reduce((acc, d) => acc + d.grossOperatingCents, 0);
+    const invoices = await db.query(
+      `SELECT EXTRACT(QUARTER FROM issued_at)::int AS quarter,
+              SUM(base_cents) AS base_cents, SUM(iva_cents) AS iva_cents, SUM(total_cents) AS total_cents,
+              COUNT(*) AS count
+       FROM invoices
+       WHERE hotel_id = $1 AND status IN ('issued', 'rectified') AND kind = 'invoice'
+         AND issued_at >= $2::timestamptz AND issued_at < ($3::date + INTERVAL '1 day')
+       GROUP BY 1 ORDER BY 1`,
+      [request.params.hotelId, from, to]
+    );
+    const invoiceRows = cast<{ quarter: number; base_cents: string; iva_cents: string; total_cents: string; count: string }>(invoices);
+    const ivaByQuarter = [1, 2, 3, 4].map((q) => {
+      const row = invoiceRows.find((r) => Number(r.quarter) === q);
+      return {
+        quarter: q,
+        baseCents: row ? Number(row.base_cents) : 0,
+        ivaCents: row ? Number(row.iva_cents) : 0,
+        totalCents: row ? Number(row.total_cents) : 0,
+        invoiceCount: row ? Number(row.count) : 0
+      };
+    });
+    const totalInvoiced = ivaByQuarter.reduce(
+      (acc, q) => ({
+        baseCents: acc.baseCents + q.baseCents,
+        ivaCents: acc.ivaCents + q.ivaCents,
+        totalCents: acc.totalCents + q.totalCents,
+        invoiceCount: acc.invoiceCount + q.invoiceCount
+      }),
+      { baseCents: 0, ivaCents: 0, totalCents: 0, invoiceCount: 0 }
+    );
+    return {
+      hotelId: request.params.hotelId,
+      year: query.year,
+      departments,
+      gopCents,
+      resultCents: gopCents,
+      ivaByQuarter,
+      totalInvoiced
+    };
+  });
+
   app.post<{ Body: unknown }>('/invoices', async (request, reply) => {
     const input = z
       .object({

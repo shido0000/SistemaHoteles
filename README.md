@@ -200,6 +200,8 @@ NPS, chat huésped-recepción y upsells desde la app de huésped.
 
 19. ✅ Ronda I — distribución avanzada: **push de tarifas (ARI) por canal** con upsert por fecha/tipo y precio de venta inflado por la comisión del OTA (`POST /channels/:id/push-rates` + historial en `/channels/:id/rate-pushes`), **stop-sell por canal y rango de fechas** (`POST /channels/:id/stop-sell` con close/open; el push de disponibilidad fuerza disponible 0 y cerrado en las fechas cerradas, visible en `closedByStopSell`), e **informe de paridad tarifaria** (`GET /parity?hotelId&from&to`): compara el precio directo del calendario tarifario con el precio de venta por canal y lista las infracciones donde el OTA vende por debajo del directo. Sección de paridad de tarifas en la página admin Comercial.
 
+20. ✅ Ronda J — fiscalidad española: **modelo 303** trimestral (`GET /hotels/:id/iva/303?year&quarter`) con casillas 01/03 (base imponible y cuota repercutida al 10 %), neto de rectificativas, desglose por serie, recuento de facturas y **retenciones de IEET** para el modelo 216; **libro registro de facturas emitidas en CSV** (`GET /hotels/:id/iva/303/:year/:quarter/export`) con serie, número, fecha, reserva, tipo, base, IVA y total; y **cierre de ejercicio** (`GET /hotels/:id/fiscal-close?year`) con P&L USALI por departamento, GOP, e IVA facturado por trimestre. Las facturas rectificadas computan junto a su rectificativa (no se pierden del trimestre). Sección Modelo 303 con selector de trimestre y descarga CSV en la página admin Finanzas.
+
 ## Pendiente — credenciales de producción
 
 Los conectores del bloque 1 ya hablan los protocolos reales; para el paso a producción solo
