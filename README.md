@@ -192,6 +192,8 @@ NPS, chat huésped-recepción y upsells desde la app de huésped.
 
 15. ✅ Ronda E — grupos y cuentas corporativas: **cuentas corporativas** con tarifa negociada por descuento (`/hotels/:id/corporate-accounts`), **línea de crédito** con control de exposición al crear la reserva (409 al superar el límite), **master folio de grupo** (`/group-blocks/:id/master-folio` con cargos manuales, traspaso del folio individual al checkout con `routeToMaster` y cobros parciales), **aging de cuentas por cobrar** por tramos 0-30/31-60/61-90/90+ (`/hotels/:id/corporate/ar-aging`), **auto-release de bloques** caducados por cutoff (`/hotels/:id/group-blocks/auto-release`) y **compras** en F&B: proveedores, órdenes de compra con líneas y recepción de mercancía que actualiza el stock (`/purchase-orders/:id/receive`). Sección de cuentas corporativas con aging en la página admin Comercial.
 
+16. ✅ Ronda F — operación de recepción y pricing: **calendario tarifario por fecha** (`/hotels/:id/rate-calendar` con días de la semana y upsert por fecha) que precio el widget y las reservas por noche (temporadas y fines de semana), **room move** con trazabilidad y habitaciones (`POST /reservations/:code/room-move`, la habitación anterior queda sucia), **peticiones de huésped** con SLA y eventos (`/reservations/:code/requests`), **objetos perdidos** con custodia, devolución y fecha límite de retención (`/lost-and-found`) y **cierre de caja Z** diario con totales por método, arqueo con desviación y número secuencial (`/hotels/:id/cash-close`). Secciones de peticiones y objetos perdidos en la página admin Recepción.
+
 ## Pendiente — credenciales de producción
 
 Los conectores del bloque 1 ya hablan los protocolos reales; para el paso a producción solo

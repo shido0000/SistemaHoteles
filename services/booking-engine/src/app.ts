@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import { quoteStay } from '@sistema/shared';
+import { quoteStay, nightsBetween } from '@sistema/shared';
 import { cachedJson, MemoryCache, type Cache, Db, ValidationError, NotFoundError, cast } from '@sistema/service-kit';
 import { PmsClient } from './pmsClient';
 
@@ -93,11 +93,12 @@ export function buildApp(pms: PmsClient, db?: Db, cache: Cache = new MemoryCache
       30,
       async () => {
         const hotel = (await pms.hotel(query.hotelId)) as { currency?: string };
-        const [availability, ratePlans] = await Promise.all([
+        const [availability, ratePlans, rateCalendar] = await Promise.all([
           pms.availability(query.hotelId, query.from, query.to),
-          pms.ratePlans(query.hotelId)
+          pms.ratePlans(query.hotelId),
+          pms.rateCalendar(query.hotelId, query.from, query.to).catch(() => [])
         ]);
-        return { hotel, availability, ratePlans };
+        return { hotel, availability, ratePlans, rateCalendar };
       }
     );
     const hotel = payload.hotel as { currency?: string };
@@ -105,6 +106,14 @@ export function buildApp(pms: PmsClient, db?: Db, cache: Cache = new MemoryCache
 
     const roomTypes = roomTypesRaw as unknown as RoomTypeAvailability[];
     const plans = (payload.ratePlans ?? []) as unknown as RatePlanRow[];
+    const calendar = (payload.rateCalendar ?? []) as unknown as Array<{ roomTypeId: string; date: string; priceCents: number }>;
+    const calendarByType = new Map<string, Map<string, number>>();
+    for (const entry of calendar) {
+      const byDate = calendarByType.get(entry.roomTypeId) ?? new Map<string, number>();
+      byDate.set(entry.date, entry.priceCents);
+      calendarByType.set(entry.roomTypeId, byDate);
+    }
+    const stayNights = nightsBetween(query.from, query.to);
 
     const promo = db && query.promoCode
       ? await findValidPromo(db, query.hotelId, query.promoCode, query.from).catch(() => null)
@@ -115,9 +124,14 @@ export function buildApp(pms: PmsClient, db?: Db, cache: Cache = new MemoryCache
       .map((rt) => {
         const plan = plans.find((p) => p.room_type_id === rt.id);
         const bookable = rt.nights.every((n) => n.available > 0) && Boolean(plan);
+        const byDate = calendarByType.get(rt.id);
         let quote = plan
           ? quoteStay(plan.base_price_cents, query.from, query.to, hotel.currency ?? 'EUR')
           : null;
+        if (quote && plan && byDate && byDate.size > 0) {
+          const subtotal = stayNights.reduce((acc, night) => acc + (byDate.get(night) ?? plan.base_price_cents), 0);
+          quote = { ...quote, subtotalCents: subtotal };
+        }
         if (quote && promo) {
           const discount = promoDiscountCents(promo, quote.subtotalCents);
           quote = { ...quote, subtotalCents: quote.subtotalCents - discount };

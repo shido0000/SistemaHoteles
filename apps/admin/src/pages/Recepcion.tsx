@@ -34,6 +34,25 @@ interface GuestHit {
   phone: string | null;
 }
 
+interface GuestRequest {
+  id: string;
+  reservationCode: string;
+  type: string;
+  note: string | null;
+  slaMinutes: number;
+  status: string;
+}
+
+interface LostItem {
+  id: string;
+  item: string;
+  foundLocation: string | null;
+  foundDate: string;
+  roomNumber: string | null;
+  status: string;
+  returnedTo: string | null;
+}
+
 function euros(cents: number): string {
   return `${(cents / 100).toFixed(2)} €`;
 }
@@ -57,6 +76,14 @@ export function Recepcion() {
   const [transferConsent, setTransferConsent] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
+  const [requests, setRequests] = useState<GuestRequest[]>([]);
+  const [lostItems, setLostItems] = useState<LostItem[]>([]);
+  const [reqCode, setReqCode] = useState('');
+  const [reqType, setReqType] = useState('other');
+  const [reqNote, setReqNote] = useState('');
+  const [lostItem, setLostItem] = useState('');
+  const [lostWhere, setLostWhere] = useState('');
+
   async function load() {
     if (!hotelId) return;
     localStorage.setItem('sh_hotel', hotelId);
@@ -78,6 +105,86 @@ export function Recepcion() {
       .then(setHotels)
       .catch(() => setHotels([]));
   }, [hotelId]);
+
+  async function loadFront() {
+    if (!hotelId) return;
+    try {
+      const [reqs, lost] = await Promise.all([
+        api<GuestRequest[]>(`/core-pms/hotels/${hotelId}/requests?status=open`),
+        api<LostItem[]>(`/core-pms/hotels/${hotelId}/lost-and-found?status=stored`)
+      ]);
+      setRequests(reqs);
+      setLostItems(lost);
+    } catch {
+      setRequests([]);
+      setLostItems([]);
+    }
+  }
+
+  useEffect(() => {
+    void loadFront();
+  }, [hotelId]);
+
+  async function createRequest(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    try {
+      await api(`/core-pms/reservations/${reqCode}/requests`, {
+        method: 'POST',
+        body: JSON.stringify({ type: reqType, note: reqNote || undefined })
+      });
+      setReqCode('');
+      setReqNote('');
+      setNotice('Petición creada');
+      await loadFront();
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }
+
+  async function completeRequest(id: string) {
+    setError(null);
+    try {
+      await api(`/core-pms/requests/${id}/complete`, { method: 'POST' });
+      await loadFront();
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }
+
+  async function createLostItem(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    try {
+      await api(`/core-pms/hotels/${hotelId}/lost-and-found`, {
+        method: 'POST',
+        body: JSON.stringify({
+          item: lostItem,
+          foundLocation: lostWhere || undefined,
+          foundDate: new Date().toISOString().slice(0, 10)
+        })
+      });
+      setLostItem('');
+      setLostWhere('');
+      setNotice('Objeto registrado');
+      await loadFront();
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }
+
+  async function returnItem(id: string) {
+    setError(null);
+    try {
+      await api(`/core-pms/lost-and-found/${id}/return`, {
+        method: 'POST',
+        body: JSON.stringify({ returnedTo: 'Cliente' })
+      });
+      await loadFront();
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }
 
   async function openFolio(code: string, status?: string) {
     setSelected(code);
@@ -322,6 +429,74 @@ export function Recepcion() {
           )}
         </div>
       )}
+
+      <h2>Peticiones de huésped (abiertas)</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Reserva</th>
+            <th>Tipo</th>
+            <th>Nota</th>
+            <th>Acciones</th>
+          </tr>
+        </thead>
+        <tbody>
+          {requests.map((r) => (
+            <tr key={r.id}>
+              <td>{r.reservationCode}</td>
+              <td>{r.type}</td>
+              <td>{r.note ?? '—'}</td>
+              <td>
+                <button onClick={() => completeRequest(r.id)}>Completar</button>
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <form onSubmit={createRequest} className="inline-form">
+        <input placeholder="Código de reserva" value={reqCode} onChange={(e) => setReqCode(e.target.value)} required />
+        <select value={reqType} onChange={(e) => setReqType(e.target.value)}>
+          <option value="wake_up">Despertador</option>
+          <option value="amenity">Amenity</option>
+          <option value="cleaning">Limpieza</option>
+          <option value="maintenance">Mantenimiento</option>
+          <option value="transport">Transporte</option>
+          <option value="other">Otra</option>
+        </select>
+        <input placeholder="Nota (opcional)" value={reqNote} onChange={(e) => setReqNote(e.target.value)} />
+        <button type="submit">Crear petición</button>
+      </form>
+
+      <h2>Objetos perdidos (en custodia)</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Objeto</th>
+            <th>Lugar</th>
+            <th>Fecha</th>
+            <th>Hab.</th>
+            <th>Acciones</th>
+          </tr>
+        </thead>
+        <tbody>
+          {lostItems.map((l) => (
+            <tr key={l.id}>
+              <td>{l.item}</td>
+              <td>{l.foundLocation ?? '—'}</td>
+              <td>{l.foundDate}</td>
+              <td>{l.roomNumber ?? '—'}</td>
+              <td>
+                <button onClick={() => returnItem(l.id)}>Devolver</button>
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <form onSubmit={createLostItem} className="inline-form">
+        <input placeholder="Objeto encontrado" value={lostItem} onChange={(e) => setLostItem(e.target.value)} required />
+        <input placeholder="Lugar (opcional)" value={lostWhere} onChange={(e) => setLostWhere(e.target.value)} />
+        <button type="submit">Registrar objeto</button>
+      </form>
     </section>
   );
 }

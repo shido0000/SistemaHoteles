@@ -209,8 +209,8 @@ export function registerCorporateRoutes(app: FastifyInstance, db: Db): void {
     const balance = Number(folio?.balance ?? 0);
     if (input.amountCents > balance) throw ConflictError(`payment exceeds master folio balance (${balance})`);
     const row = await db.queryOne(
-      `INSERT INTO master_folio_charges (id, block_id, description, amount_cents, kind) VALUES ($1, $2, $3, $4, 'payment') RETURNING *`,
-      [randomUUID(), block.id, `Cobro ${input.method}`, input.amountCents]
+      `INSERT INTO master_folio_charges (id, block_id, description, amount_cents, kind, method) VALUES ($1, $2, $3, $4, 'payment', $5) RETURNING *`,
+      [randomUUID(), block.id, `Cobro ${input.method}`, input.amountCents, input.method]
     );
     await recordEvent(db, 'master_folio.payment', { blockId: block.id, hotelId: block.hotel_id, amountCents: input.amountCents, method: input.method });
     reply.code(201);
