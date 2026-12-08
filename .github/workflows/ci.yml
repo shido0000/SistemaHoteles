@@ -110,6 +110,8 @@ jobs:
         run: node scripts/smoke-block1.js
       - name: Smoke rounds A-C (night audit + políticas + WhatsApp inbound + roles/2FA + vault + pickup + informes + promos/vouchers + firma)
         run: node scripts/smoke-abc.js
+      - name: Smoke Ronda D (tape chart + asignación + bloques grupales + rooming list + lista de espera + promocodes)
+        run: node scripts/smoke-d.js
       - name: Print service logs on failure
         if: failure()
         run: |

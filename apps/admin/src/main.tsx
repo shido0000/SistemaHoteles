@@ -12,9 +12,11 @@ import { Facturas } from './pages/Facturas';
 import { Cadena } from './pages/Cadena';
 import { Marketing } from './pages/Marketing';
 import { Usuarios } from './pages/Usuarios';
+import { Comercial } from './pages/Comercial';
+import { Auditoria } from './pages/Auditoria';
 import { getLang, setLang, subscribeLang, t, type Lang } from './i18n';
 
-type Page = 'dashboard' | 'ingresos' | 'recepcion' | 'housekeeping' | 'finanzas' | 'facturas' | 'cadena' | 'marketing' | 'usuarios' | 'onboarding';
+type Page = 'dashboard' | 'ingresos' | 'recepcion' | 'housekeeping' | 'finanzas' | 'facturas' | 'cadena' | 'marketing' | 'comercial' | 'auditoria' | 'usuarios' | 'onboarding';
 
 const NAV: Array<{ id: Page; label: string }> = [
   { id: 'dashboard', label: 'dashboard' },
@@ -25,6 +27,8 @@ const NAV: Array<{ id: Page; label: string }> = [
   { id: 'facturas', label: 'facturas' },
   { id: 'cadena', label: 'cadena' },
   { id: 'marketing', label: 'marketing' },
+  { id: 'comercial', label: 'comercial' },
+  { id: 'auditoria', label: 'auditoria' },
   { id: 'usuarios', label: 'usuarios' },
   { id: 'onboarding', label: 'onboarding' }
 ];
@@ -148,6 +152,8 @@ function App() {
         {page === 'facturas' && <Facturas hotels={hotels} hotelId={hotelId} />}
         {page === 'cadena' && <Cadena />}
         {page === 'marketing' && <Marketing hotelId={hotelId} />}
+        {page === 'comercial' && <Comercial hotelId={hotelId} />}
+        {page === 'auditoria' && <Auditoria hotelId={hotelId} />}
         {page === 'usuarios' && <Usuarios />}
         {page === 'onboarding' && <Onboarding onCreated={loadHotels} />}
       </main>

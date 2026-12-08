@@ -6,6 +6,8 @@ import { registerReservationRoutes } from './routes/reservations';
 import { registerAvailabilityRoutes } from './routes/availability';
 import { registerOnboardingRoutes, linkParty } from './routes/onboarding';
 import { registerNightAuditRoutes } from './routes/nightaudit';
+import { registerPlanningRoutes } from './routes/planning';
+import { registerGroupRoutes } from './routes/groups';
 
 export function buildApp(db: Db, options: { apiKey?: string } = {}): FastifyInstance {
   const app = Fastify({ logger: false });
@@ -45,6 +47,8 @@ export function buildApp(db: Db, options: { apiKey?: string } = {}): FastifyInst
   registerAvailabilityRoutes(app, db);
   registerOnboardingRoutes(app, db);
   registerNightAuditRoutes(app, db);
+  registerPlanningRoutes(app, db);
+  registerGroupRoutes(app, db);
 
   return app;
 }

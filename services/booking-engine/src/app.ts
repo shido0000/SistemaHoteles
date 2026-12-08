@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { quoteStay } from '@sistema/shared';
-import { cachedJson, MemoryCache, type Cache, Db, ValidationError, NotFoundError } from '@sistema/service-kit';
+import { cachedJson, MemoryCache, type Cache, Db, ValidationError, NotFoundError, cast } from '@sistema/service-kit';
 import { PmsClient } from './pmsClient';
 
 const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'expected YYYY-MM-DD');
@@ -187,6 +187,12 @@ export function buildApp(pms: PmsClient, db?: Db, cache: Cache = new MemoryCache
     return pms.reservation(request.params.code);
   });
 
+  app.post<{ Params: { hotelId: string }; Body: unknown }>('/hotels/:hotelId/waitlist', async (request, reply) => {
+    const result = await pms.request<Record<string, unknown>>('POST', `/hotels/${request.params.hotelId}/waitlist`, request.body);
+    reply.code(201);
+    return result;
+  });
+
   if (!db) return app;
 
   app.post<{ Params: { hotelId: string }; Body: unknown }>('/hotels/:hotelId/promocodes', async (request, reply) => {
@@ -207,6 +213,15 @@ export function buildApp(pms: PmsClient, db?: Db, cache: Cache = new MemoryCache
     );
     reply.code(201);
     return row;
+  });
+
+  app.get<{ Params: { hotelId: string } }>('/hotels/:hotelId/promocodes', async (request) => {
+    return cast(
+      await db.query(
+        'SELECT id, hotel_id AS "hotelId", code, pct_off AS "pctOff", cents_off AS "centsOff", valid_from AS "validFrom", valid_to AS "validTo", max_redemptions AS "maxRedemptions", redemptions, active FROM promocodes WHERE hotel_id = $1 ORDER BY created_at',
+        [request.params.hotelId]
+      )
+    );
   });
 
   app.post<{ Params: { hotelId: string }; Body: unknown }>('/hotels/:hotelId/vouchers', async (request, reply) => {
