@@ -375,6 +375,36 @@ export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClien
     };
   });
 
+  app.get<{ Params: { hotelId: string }; Querystring: unknown }>('/hotels/:hotelId/ieet/216', async (request) => {
+    const query = z
+      .object({ year: z.coerce.number().int().min(2000).max(2100), quarter: z.coerce.number().int().min(1).max(4) })
+      .parse(request.query);
+    const { from, toExclusive } = quarterRange(query.year, query.quarter);
+    const rows = await db.query(
+      `SELECT category, SUM(ieet_cents) AS withheld_cents, COUNT(*) AS doc_count
+       FROM invoices
+       WHERE hotel_id = $1 AND status IN ('issued', 'rectified')
+         AND ieet_cents <> 0
+         AND issued_at >= $2::timestamptz AND issued_at < $3::timestamptz
+       GROUP BY category ORDER BY category`,
+      [request.params.hotelId, from, toExclusive]
+    );
+    const byCategory = cast<{ category: string; withheld_cents: string; doc_count: string }>(rows).map((r) => ({
+      category: r.category,
+      withheldCents: Number(r.withheld_cents),
+      documentCount: Number(r.doc_count)
+    }));
+    const totalWithheldCents = byCategory.reduce((acc, c) => acc + c.withheldCents, 0);
+    return {
+      hotelId: request.params.hotelId,
+      model: '216',
+      year: query.year,
+      quarter: query.quarter,
+      byCategory,
+      totalWithheldCents
+    };
+  });
+
   app.post<{ Body: unknown }>('/invoices', async (request, reply) => {
     const input = z
       .object({

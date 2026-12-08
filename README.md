@@ -202,6 +202,8 @@ NPS, chat huésped-recepción y upsells desde la app de huésped.
 
 20. ✅ Ronda J — fiscalidad española: **modelo 303** trimestral (`GET /hotels/:id/iva/303?year&quarter`) con casillas 01/03 (base imponible y cuota repercutida al 10 %), neto de rectificativas, desglose por serie, recuento de facturas y **retenciones de IEET** para el modelo 216; **libro registro de facturas emitidas en CSV** (`GET /hotels/:id/iva/303/:year/:quarter/export`) con serie, número, fecha, reserva, tipo, base, IVA y total; y **cierre de ejercicio** (`GET /hotels/:id/fiscal-close?year`) con P&L USALI por departamento, GOP, e IVA facturado por trimestre. Las facturas rectificadas computan junto a su rectificativa (no se pierden del trimestre). Sección Modelo 303 con selector de trimestre y descarga CSV en la página admin Finanzas.
 
+21. ✅ Ronda K — autonomía del huésped y fiscalidad completa: **cotización de cancelación** (`GET /reservations/:code/cancellation-quote` con política del rate plan, días para la llegada, % y € de penalización, importe a reembolsar), **cancelación self-service verificada por email** (`POST /reservations/:code/cancel-self`; 403 si el email no coincide con el huésped, compara case-insensitive; aplica la misma penalización y cobro al folio que la cancelación de recepción) y **modelo 216** de IEET (`GET /hotels/:id/ieet/216?year&quarter`) con retenciones netas por categoría de alojamiento. Lógica de penalización unificada entre cotización, cancelación manual y self-service.
+
 ## Pendiente — credenciales de producción
 
 Los conectores del bloque 1 ya hablan los protocolos reales; para el paso a producción solo

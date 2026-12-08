@@ -124,6 +124,8 @@ jobs:
         run: node scripts/smoke-i.js
       - name: Smoke Ronda J (modelo 303 + libro registro CSV + cierre de ejercicio)
         run: node scripts/smoke-j.js
+      - name: Smoke Ronda K (cotización y cancelación self-service + modelo 216 IEET)
+        run: node scripts/smoke-k.js
       - name: Print service logs on failure
         if: failure()
         run: |
