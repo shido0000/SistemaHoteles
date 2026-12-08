@@ -26,7 +26,9 @@ const ratePlanInput = z.object({
   roomTypeId: z.string().uuid(),
   code: z.string().min(1),
   name: z.string().min(1),
-  basePriceCents: z.coerce.number().int().min(0)
+  basePriceCents: z.coerce.number().int().min(0),
+  cancellationPolicy: z.enum(['flexible', 'moderate', 'strict']).default('flexible'),
+  noShowFeePct: z.coerce.number().int().min(0).max(100).default(100)
 });
 
 const guestInput = z.object({
@@ -108,8 +110,8 @@ export async function registerCatalogRoutes(app: FastifyInstance, db: Db): Promi
     const roomType = await db.queryOne('SELECT * FROM room_types WHERE id = $1 AND hotel_id = $2', [input.roomTypeId, request.params.hotelId]);
     if (!roomType) throw NotFoundError(`room type ${input.roomTypeId} not found`);
     const row = await db.queryOne(
-      'INSERT INTO rate_plans (id, hotel_id, room_type_id, code, name, base_price_cents) VALUES ($1, $2, $3, $4, $5, $6) RETURNING *',
-      [randomUUID(), request.params.hotelId, input.roomTypeId, input.code, input.name, input.basePriceCents]
+      'INSERT INTO rate_plans (id, hotel_id, room_type_id, code, name, base_price_cents, cancellation_policy, no_show_fee_pct) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *',
+      [randomUUID(), request.params.hotelId, input.roomTypeId, input.code, input.name, input.basePriceCents, input.cancellationPolicy, input.noShowFeePct]
     );
     reply.code(201);
     return row;
@@ -182,17 +184,19 @@ export async function registerCatalogRoutes(app: FastifyInstance, db: Db): Promi
     const input = z
       .object({
         basePriceCents: z.coerce.number().int().min(0).optional(),
-        name: z.string().min(1).optional()
+        name: z.string().min(1).optional(),
+        cancellationPolicy: z.enum(['flexible', 'moderate', 'strict']).optional(),
+        noShowFeePct: z.coerce.number().int().min(0).max(100).optional()
       })
       .parse(request.body);
-    if (input.basePriceCents === undefined && input.name === undefined) {
+    if (input.basePriceCents === undefined && input.name === undefined && input.cancellationPolicy === undefined && input.noShowFeePct === undefined) {
       throw ValidationError('nothing to update');
     }
     const plan = await db.queryOne('SELECT * FROM rate_plans WHERE id = $1', [request.params.ratePlanId]);
     if (!plan) throw NotFoundError(`rate plan ${request.params.ratePlanId} not found`);
     const row = await db.queryOne(
-      'UPDATE rate_plans SET base_price_cents = COALESCE($1, base_price_cents), name = COALESCE($2, name) WHERE id = $3 RETURNING *',
-      [input.basePriceCents ?? null, input.name ?? null, request.params.ratePlanId]
+      'UPDATE rate_plans SET base_price_cents = COALESCE($1, base_price_cents), name = COALESCE($2, name), cancellation_policy = COALESCE($3, cancellation_policy), no_show_fee_pct = COALESCE($4, no_show_fee_pct) WHERE id = $5 RETURNING *',
+      [input.basePriceCents ?? null, input.name ?? null, input.cancellationPolicy ?? null, input.noShowFeePct ?? null, request.params.ratePlanId]
     );
     return row;
   });

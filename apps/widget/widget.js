@@ -5,6 +5,40 @@
   var HOTEL_ID = window.SistemaWidget && window.SistemaWidget.hotelId;
   var container = null;
 
+  var I18N = {
+    es: {
+      availability: 'Disponibilidad',
+      notAvailable: 'No disponible',
+      book: 'Reservar',
+      loadError: 'No se pudo cargar la disponibilidad: ',
+      firstName: 'Nombre',
+      lastName: 'Apellidos',
+      email: 'Email',
+      confirm: 'Confirmar reserva',
+      confirmed: '¡Reserva confirmada! Código: ',
+      error: 'Error: ',
+      containerMissing: 'SistemaWidget: contenedor '
+    },
+    en: {
+      availability: 'Availability',
+      notAvailable: 'Not available',
+      book: 'Book',
+      loadError: 'Could not load availability: ',
+      firstName: 'First name',
+      lastName: 'Last name',
+      email: 'Email',
+      confirm: 'Confirm booking',
+      confirmed: 'Booking confirmed! Code: ',
+      error: 'Error: ',
+      containerMissing: 'SistemaWidget: container '
+    }
+  };
+
+  function t(key) {
+    var lng = (window.SistemaWidget && window.SistemaWidget.lang) || localStorage.getItem('sh_lang') || 'es';
+    return (I18N[lng] && I18N[lng][key]) || I18N.es[key] || key;
+  }
+
   function h(tag, attrs, children) {
     var el = document.createElement(tag);
     Object.keys(attrs || {}).forEach(function (k) {
@@ -30,16 +64,16 @@
 
   function renderError(message) {
     container.innerHTML = '';
-    container.appendChild(h('p', { class: 'shw-error' }, ['No se pudo cargar la disponibilidad: ' + message]));
+    container.appendChild(h('p', { class: 'shw-error' }, [t('loadError') + message]));
   }
 
   function renderQuotes(data) {
     container.innerHTML = '';
-    container.appendChild(h('h3', {}, ['Disponibilidad']));
+    container.appendChild(h('h3', {}, [t('availability')]));
     data.quotes.forEach(function (q) {
       var row = h('div', { class: 'shw-quote' }, [
         h('strong', {}, [q.roomTypeCode]),
-        h('span', {}, [q.bookable ? euros(q.quote && q.quote.totalCents) : 'No disponible']),
+        h('span', {}, [q.bookable ? euros(q.quote && q.quote.totalCents) : t('notAvailable')]),
         h(
           'button',
           {
@@ -49,7 +83,7 @@
               else openForm(q);
             }
           },
-          ['Reservar']
+          [t('book')]
         )
       ]);
       container.appendChild(row);
@@ -58,9 +92,9 @@
 
   function openForm(quote) {
     container.innerHTML = '';
-    var firstName = h('input', { placeholder: 'Nombre' });
-    var lastName = h('input', { placeholder: 'Apellidos' });
-    var email = h('input', { type: 'email', placeholder: 'Email' });
+    var firstName = h('input', { placeholder: t('firstName') });
+    var lastName = h('input', { placeholder: t('lastName') });
+    var email = h('input', { type: 'email', placeholder: t('email') });
     var form = h(
       'form',
       {
@@ -82,15 +116,15 @@
           })
             .then(function (res) {
               container.innerHTML = '';
-              container.appendChild(h('p', { class: 'shw-ok' }, ['¡Reserva confirmada! Código: ' + res.code]));
+              container.appendChild(h('p', { class: 'shw-ok' }, [t('confirmed') + res.code]));
             })
             .catch(function (err) {
               container.innerHTML = '';
-              container.appendChild(h('p', { class: 'shw-error' }, ['Error: ' + err.message]));
+              container.appendChild(h('p', { class: 'shw-error' }, [t('error') + err.message]));
             });
         }
       },
-      [firstName, lastName, email, h('button', { type: 'submit' }, ['Confirmar reserva'])]
+      [firstName, lastName, email, h('button', { type: 'submit' }, [t('confirm')])]
     );
     container.appendChild(form);
   }
@@ -146,7 +180,7 @@
   window.SistemaWidget = window.SistemaWidget || {};
   window.SistemaWidget.mount = function (selector) {
     container = document.querySelector(selector);
-    if (!container) throw new Error('SistemaWidget: contenedor ' + selector + ' no encontrado');
+    if (!container) throw new Error(t('containerMissing') + selector);
     container.className = (container.className || '') + ' shw-root';
     if (HOTEL_ID) {
       search();

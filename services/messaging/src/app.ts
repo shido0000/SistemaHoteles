@@ -181,5 +181,151 @@ export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClien
     return { ok: true };
   });
 
+  app.get<{ Querystring: unknown }>('/webhooks/whatsapp', async (request, reply) => {
+    const query = z.object({ 'hub.mode': z.string(), 'hub.verify_token': z.string(), 'hub.challenge': z.string() }).parse(request.query);
+    const expected = process.env.WHATSAPP_VERIFY_TOKEN;
+    if (!expected || query['hub.verify_token'] !== expected) {
+      reply.code(403);
+      return { ok: false, reason: 'invalid verify token' };
+    }
+    reply.header('content-type', 'text/plain; charset=utf-8');
+    return query['hub.challenge'];
+  });
+
+  app.post<{ Body: unknown }>('/webhooks/whatsapp', async (request, reply) => {
+    const payload = z
+      .object({
+        entry: z
+          .array(
+            z.object({
+              changes: z.array(
+                z.object({
+                  value: z.object({
+                    metadata: z.object({ phone_number_id: z.string() }).passthrough(),
+                    contacts: z
+                      .array(z.object({ wa_id: z.string(), profile: z.object({ name: z.string().optional() }).optional() }).passthrough())
+                      .optional(),
+                    messages: z
+                      .array(
+                        z.object({
+                          from: z.string(),
+                          text: z.object({ body: z.string().min(1) }).optional(),
+                          type: z.string().optional()
+                        })
+                      )
+                      .optional()
+                  })
+                })
+              )
+            })
+          )
+          .default([])
+      })
+      .parse(request.body);
+    const processed: string[] = [];
+    for (const entry of payload.entry) {
+      for (const change of entry.changes) {
+        for (const message of change.value.messages ?? []) {
+          const body = message.text?.body;
+          if (!body) continue;
+          const phone = message.from;
+          const guests = await pms
+            .request<Array<Record<string, unknown>>>('GET', `/guests/search?q=${encodeURIComponent(phone)}`)
+            .catch(() => []);
+          const guest = guests[0] ?? null;
+          let reservationCode = `wa-${phone}`;
+          let hotelId: string | null = guest ? String(guest.hotelId) : null;
+          if (guest) {
+            const reservations = await pms
+              .request<Array<Record<string, unknown>>>('GET', `/hotels/${String(guest.hotelId)}/reservations?status=checked_in`)
+              .catch(() => []);
+            const stay = reservations.find((r) => String(r.guestId) === String(guest.id)) ?? reservations[0];
+            if (stay) reservationCode = String(stay.code);
+          }
+          await db.query(
+            `INSERT INTO chat_messages (id, hotel_id, reservation_code, direction, body, author)
+             VALUES ($1, $2::uuid, $3, 'guest_to_staff', $4, $5)`,
+            [
+              randomUUID(),
+              hotelId ?? '00000000-0000-0000-0000-000000000000',
+              reservationCode,
+              body,
+              guest ? `WhatsApp: ${String(guest.firstName)}` : `WhatsApp ${phone}`
+            ]
+          );
+          processed.push(reservationCode);
+        }
+      }
+    }
+    reply.code(200);
+    return { ok: true, processed };
+  });
+
+  app.post<{ Params: { hotelId: string }; Body: unknown }>('/hotels/:hotelId/reports/schedule', async (request, reply) => {
+    const input = z
+      .object({
+        reportType: z.enum(['night_audit']).default('night_audit'),
+        hour: z.coerce.number().int().min(0).max(23).default(3),
+        toEmail: z.string().email()
+      })
+      .parse(request.body ?? {});
+    const row = await db.queryOne(
+      'INSERT INTO scheduled_reports (id, hotel_id, report_type, hour, to_email) VALUES ($1, $2, $3, $4, $5) RETURNING id, hotel_id AS "hotelId", report_type AS "reportType", hour, to_email AS "toEmail", active, last_sent_at AS "lastSentAt"',
+      [randomUUID(), request.params.hotelId, input.reportType, input.hour, input.toEmail]
+    );
+    reply.code(201);
+    return row;
+  });
+
+  app.get<{ Params: { hotelId: string } }>('/hotels/:hotelId/reports/schedule', async (request) => {
+    return cast(
+      await db.query(
+        'SELECT id, hotel_id AS "hotelId", report_type AS "reportType", hour, to_email AS "toEmail", active, last_sent_at AS "lastSentAt" FROM scheduled_reports WHERE hotel_id = $1 ORDER BY created_at',
+        [request.params.hotelId]
+      )
+    );
+  });
+
+  app.delete<{ Params: { id: string } }>('/reports/schedule/:id', async (request) => {
+    const row = await db.queryOne('UPDATE scheduled_reports SET active = false WHERE id = $1 RETURNING id', [request.params.id]);
+    if (!row) throw NotFoundError(`scheduled report ${request.params.id} not found`);
+    return { ok: true };
+  });
+
   poller.start();
+}
+
+function todayUtc(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+export async function runScheduledReports(db: Db, pms: PmsClient): Promise<number> {
+  const hour = new Date().getUTCHours();
+  const due = cast<{ id: string; hotel_id: string; report_type: string; to_email: string; last_sent_at: string | null }>(
+    await db.query('SELECT * FROM scheduled_reports WHERE active AND hour = $1', [hour])
+  );
+  let sent = 0;
+  for (const report of due) {
+    const today = todayUtc();
+    if (report.last_sent_at && new Date(report.last_sent_at).toISOString().slice(0, 10) >= today) continue;
+    const summary = await pms
+      .request<Record<string, unknown>>('GET', `/hotels/${report.hotel_id}/night-audit/${today}/report`)
+      .catch(() => null);
+    const lines = summary
+      ? [
+          `Informe diario ${today} (hotel ${report.hotel_id})`,
+          `Llegadas: ${(summary.arrivals as unknown[] | undefined)?.length ?? 0}`,
+          `Salidas: ${(summary.departures as unknown[] | undefined)?.length ?? 0}`,
+          `No-shows: ${(summary.noShows as unknown[] | undefined)?.length ?? 0}`
+        ].join('\n')
+      : `Informe diario ${today}: sin night audit ejecutado para hotel ${report.hotel_id}.`;
+    await db.query(
+      `INSERT INTO messages (id, hotel_id, reservation_code, guest_email, channel, template_code, body, status, trigger_source)
+       VALUES ($1, $2, NULL, $3, 'email', 'night_report', $4, 'sent', 'scheduled_report')`,
+      [randomUUID(), report.hotel_id, report.to_email, lines]
+    );
+    await db.query('UPDATE scheduled_reports SET last_sent_at = now() WHERE id = $1', [report.id]);
+    sent += 1;
+  }
+  return sent;
 }

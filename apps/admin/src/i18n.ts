@@ -55,7 +55,15 @@ const DICT: Record<Lang, Record<string, string>> = {
     send: 'Enviar',
     recipients: 'destinatarios',
     loading: 'Cargando…',
-    save: 'Guardar'
+    save: 'Guardar',
+    usuarios: 'Usuarios',
+    role: 'Rol',
+    active: 'Activo',
+    activate: 'Activar',
+    deactivate: 'Desactivar',
+    createUser: 'Crear usuario',
+    userCreated: 'Usuario creado correctamente',
+    twoFactorCode: 'Código 2FA (app autenticadora)'
   },
   en: {
     login: 'Sign in',
@@ -111,7 +119,15 @@ const DICT: Record<Lang, Record<string, string>> = {
     send: 'Send',
     recipients: 'recipients',
     loading: 'Loading…',
-    save: 'Save'
+    save: 'Save',
+    usuarios: 'Users',
+    role: 'Role',
+    active: 'Active',
+    activate: 'Activate',
+    deactivate: 'Deactivate',
+    createUser: 'Create user',
+    userCreated: 'User created successfully',
+    twoFactorCode: '2FA code (authenticator app)'
   }
 };
 

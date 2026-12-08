@@ -108,6 +108,8 @@ jobs:
         run: node scripts/smoke-buyer.js
       - name: Smoke block1 (Redsys + Stripe + iCal + Booking XML + Verifactu + SES + WhatsApp/SMS + cerraduras/BMS)
         run: node scripts/smoke-block1.js
+      - name: Smoke rounds A-C (night audit + políticas + WhatsApp inbound + roles/2FA + vault + pickup + informes + promos/vouchers + firma)
+        run: node scripts/smoke-abc.js
       - name: Print service logs on failure
         if: failure()
         run: |

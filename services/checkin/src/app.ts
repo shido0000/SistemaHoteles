@@ -60,7 +60,8 @@ export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClien
         firstName: z.string().min(1),
         lastName: z.string().min(1),
         nationality: z.string().length(2),
-        birthdate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/)
+        birthdate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+        signatureData: z.string().max(150_000).startsWith('data:image/').optional()
       })
       .parse(request.body);
     const checkin = await db.queryOne('SELECT * FROM online_checkins WHERE token = $1', [request.params.token]);
@@ -80,9 +81,10 @@ export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClien
     const row = await db.queryOne(
       `UPDATE online_checkins
        SET status = 'completed', doc_type = $1, doc_number = $2, doc_first_name = $3, doc_last_name = $4,
-           doc_nationality = $5, doc_birthdate = $6::date, ses_payload = $7::jsonb, ses_status = 'submitted', completed_at = now()
+           doc_nationality = $5, doc_birthdate = $6::date, ses_payload = $7::jsonb, ses_status = 'submitted', completed_at = now(),
+           signature_data = $9::text, signed_at = CASE WHEN $9::text IS NULL THEN signed_at ELSE now() END
        WHERE id = $8 RETURNING *`,
-      [input.docType, input.docNumber, input.firstName, input.lastName, input.nationality, input.birthdate, JSON.stringify(sesPayload), checkin.id]
+      [input.docType, input.docNumber, input.firstName, input.lastName, input.nationality, input.birthdate, JSON.stringify(sesPayload), checkin.id, input.signatureData ?? null]
     );
     try {
       const xml = buildSesXml(
@@ -135,7 +137,8 @@ export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClien
   app.get<{ Params: { hotelId: string } }>('/hotels/:hotelId/travellers', async (request) => {
     return cast(
       await db.query(
-        `SELECT reservation_code, doc_type, doc_number, doc_first_name, doc_last_name, doc_nationality, doc_birthdate, completed_at
+        `SELECT reservation_code, doc_type, doc_number, doc_first_name, doc_last_name, doc_nationality, doc_birthdate, completed_at,
+                (signature_data IS NOT NULL) AS has_signature
          FROM online_checkins WHERE hotel_id = $1 AND status = 'completed' ORDER BY completed_at DESC`,
         [request.params.hotelId]
       )

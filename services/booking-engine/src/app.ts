@@ -1,7 +1,8 @@
+import { randomUUID } from 'node:crypto';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { quoteStay } from '@sistema/shared';
-import { cachedJson, MemoryCache, type Cache } from '@sistema/service-kit';
+import { cachedJson, MemoryCache, type Cache, Db, ValidationError, NotFoundError } from '@sistema/service-kit';
 import { PmsClient } from './pmsClient';
 
 const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'expected YYYY-MM-DD');
@@ -10,7 +11,8 @@ const quoteQuery = z.object({
   hotelId: z.string().uuid(),
   from: isoDate,
   to: isoDate,
-  roomTypeId: z.string().uuid().optional()
+  roomTypeId: z.string().uuid().optional(),
+  promoCode: z.string().min(1).optional()
 });
 
 const bookingInput = z.object({
@@ -21,6 +23,7 @@ const bookingInput = z.object({
   checkOut: isoDate,
   adults: z.coerce.number().int().min(1).default(2),
   children: z.coerce.number().int().min(0).default(0),
+  promoCode: z.string().min(1).optional(),
   guest: z.object({
     email: z.string().email(),
     firstName: z.string().min(1),
@@ -29,6 +32,38 @@ const bookingInput = z.object({
     language: z.string().default('es')
   })
 });
+
+interface PromoRow {
+  id: string;
+  code: string;
+  pct_off: number | null;
+  cents_off: number | null;
+  valid_from: string | null;
+  valid_to: string | null;
+  max_redemptions: number | null;
+  redemptions: number;
+}
+
+async function findValidPromo(db: Db, hotelId: string, code: string, stayDate: string): Promise<PromoRow | null> {
+  const promo = await db.queryOne<PromoRow>(
+    'SELECT * FROM promocodes WHERE hotel_id = $1 AND code = $2 AND active',
+    [hotelId, code.toUpperCase()]
+  );
+  if (!promo) return null;
+  if (promo.valid_from && stayDate < promo.valid_from) return null;
+  if (promo.valid_to && stayDate > promo.valid_to) return null;
+  if (promo.max_redemptions !== null && promo.redemptions >= promo.max_redemptions) return null;
+  return promo;
+}
+
+function promoDiscountCents(promo: PromoRow, totalCents: number): number {
+  let discount = 0;
+  if (promo.pct_off !== null) discount = Math.round((totalCents * promo.pct_off) / 100);
+  if (promo.cents_off !== null) discount = promo.cents_off;
+  return Math.min(discount, totalCents);
+}
+
+
 
 interface RatePlanRow {
   id: string;
@@ -45,7 +80,7 @@ interface RoomTypeAvailability {
   nights: Array<{ date: string; available: number }>;
 }
 
-export function buildApp(pms: PmsClient, cache: Cache = new MemoryCache()): FastifyInstance {
+export function buildApp(pms: PmsClient, db?: Db, cache: Cache = new MemoryCache()): FastifyInstance {
   const app = Fastify({ logger: false });
 
   app.get('/healthz', async () => ({ status: 'ok', service: 'booking-engine' }));
@@ -71,20 +106,29 @@ export function buildApp(pms: PmsClient, cache: Cache = new MemoryCache()): Fast
     const roomTypes = roomTypesRaw as unknown as RoomTypeAvailability[];
     const plans = (payload.ratePlans ?? []) as unknown as RatePlanRow[];
 
+    const promo = db && query.promoCode
+      ? await findValidPromo(db, query.hotelId, query.promoCode, query.from).catch(() => null)
+      : null;
+
     const quotes = roomTypes
       .filter((rt) => !query.roomTypeId || rt.id === query.roomTypeId)
       .map((rt) => {
         const plan = plans.find((p) => p.room_type_id === rt.id);
         const bookable = rt.nights.every((n) => n.available > 0) && Boolean(plan);
-        const quote = plan
+        let quote = plan
           ? quoteStay(plan.base_price_cents, query.from, query.to, hotel.currency ?? 'EUR')
           : null;
+        if (quote && promo) {
+          const discount = promoDiscountCents(promo, quote.subtotalCents);
+          quote = { ...quote, subtotalCents: quote.subtotalCents - discount };
+        }
         return {
           roomTypeId: rt.id,
           roomTypeCode: rt.code,
           bookable,
           ratePlanId: plan?.id ?? null,
           ratePlanCode: plan?.code ?? null,
+          promoApplied: quote && promo ? { code: promo.code, pctOff: promo.pct_off ?? null, centsOff: promo.cents_off ?? null } : null,
           quote
         };
       });
@@ -113,16 +157,90 @@ export function buildApp(pms: PmsClient, cache: Cache = new MemoryCache()): Fast
       channel: 'direct'
     });
 
+    let discountCents = 0;
+    if (db && input.promoCode) {
+      const promo = await findValidPromo(db, input.hotelId, input.promoCode, input.checkIn).catch(() => null);
+      if (promo) {
+        discountCents = promoDiscountCents(promo, Number(reservation.totalCents ?? 0));
+        if (discountCents > 0) {
+          await pms
+            .request('POST', `/reservations/${reservation.code}/charges`, {
+              description: `Descuento promoción ${promo.code}`,
+              amountCents: -discountCents
+            })
+            .catch(() => undefined);
+        }
+        await db.query('UPDATE promocodes SET redemptions = redemptions + 1 WHERE id = $1', [promo.id]);
+      }
+    }
+
     return reply.code(201).send({
       reservationCode: reservation.code,
       status: reservation.status,
       totalCents: reservation.totalCents,
-      currency: reservation.currency
+      currency: reservation.currency,
+      discountCents
     });
   });
 
   app.get<{ Params: { code: string } }>('/bookings/:code', async (request) => {
     return pms.reservation(request.params.code);
+  });
+
+  if (!db) return app;
+
+  app.post<{ Params: { hotelId: string }; Body: unknown }>('/hotels/:hotelId/promocodes', async (request, reply) => {
+    const input = z
+      .object({
+        code: z.string().min(3).max(40),
+        pctOff: z.coerce.number().int().min(1).max(100).optional(),
+        centsOff: z.coerce.number().int().min(1).optional(),
+        validFrom: isoDate.optional(),
+        validTo: isoDate.optional(),
+        maxRedemptions: z.coerce.number().int().min(1).optional()
+      })
+      .refine((v) => v.pctOff !== undefined || v.centsOff !== undefined, { message: 'pctOff or centsOff required' })
+      .parse(request.body ?? {});
+    const row = await db.queryOne(
+      'INSERT INTO promocodes (id, hotel_id, code, pct_off, cents_off, valid_from, valid_to, max_redemptions) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id, hotel_id AS "hotelId", code, pct_off AS "pctOff", cents_off AS "centsOff", valid_from AS "validFrom", valid_to AS "validTo", max_redemptions AS "maxRedemptions", redemptions, active',
+      [randomUUID(), request.params.hotelId, input.code.toUpperCase(), input.pctOff ?? null, input.centsOff ?? null, input.validFrom ?? null, input.validTo ?? null, input.maxRedemptions ?? null]
+    );
+    reply.code(201);
+    return row;
+  });
+
+  app.post<{ Params: { hotelId: string }; Body: unknown }>('/hotels/:hotelId/vouchers', async (request, reply) => {
+    const input = z.object({ amountCents: z.coerce.number().int().min(1), code: z.string().min(4).max(40).optional() }).parse(request.body ?? {});
+    const code = (input.code ?? `GV-${randomUUID().slice(0, 8).toUpperCase()}`).toUpperCase();
+    const row = await db.queryOne(
+      'INSERT INTO vouchers (id, hotel_id, code, amount_cents, balance_cents) VALUES ($1, $2, $3, $4, $4) RETURNING id, hotel_id AS "hotelId", code, amount_cents AS "amountCents", balance_cents AS "balanceCents", status',
+      [randomUUID(), request.params.hotelId, code, input.amountCents]
+    );
+    reply.code(201);
+    return row;
+  });
+
+  app.get<{ Params: { code: string } }>('/vouchers/:code', async (request) => {
+    const row = await db.queryOne(
+      'SELECT id, hotel_id AS "hotelId", code, amount_cents AS "amountCents", balance_cents AS "balanceCents", status FROM vouchers WHERE code = $1',
+      [request.params.code.toUpperCase()]
+    );
+    if (!row) throw NotFoundError(`voucher ${request.params.code} not found`);
+    return row;
+  });
+
+  app.post<{ Params: { code: string }; Body: unknown }>('/vouchers/:code/redeem', async (request) => {
+    const input = z.object({ amountCents: z.coerce.number().int().min(1) }).parse(request.body ?? {});
+    const voucher = await db.queryOne<{ id: string; balance_cents: number; status: string }>('SELECT * FROM vouchers WHERE code = $1', [
+      request.params.code.toUpperCase()
+    ]);
+    if (!voucher || voucher.status !== 'active') throw NotFoundError(`voucher ${request.params.code} not found`);
+    if (voucher.balance_cents < input.amountCents) throw ValidationError('insufficient voucher balance');
+    const row = await db.queryOne(
+      'UPDATE vouchers SET balance_cents = balance_cents - $2, status = CASE WHEN balance_cents - $2 <= 0 THEN \'redeemed\' ELSE status END WHERE id = $1 RETURNING id, code, balance_cents AS "balanceCents", status',
+      [voucher.id, input.amountCents]
+    );
+    return row;
   });
 
   app.setErrorHandler((error, request, reply) => {

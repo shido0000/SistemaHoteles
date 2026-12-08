@@ -11,9 +11,10 @@ import { Onboarding } from './pages/Onboarding';
 import { Facturas } from './pages/Facturas';
 import { Cadena } from './pages/Cadena';
 import { Marketing } from './pages/Marketing';
+import { Usuarios } from './pages/Usuarios';
 import { getLang, setLang, subscribeLang, t, type Lang } from './i18n';
 
-type Page = 'dashboard' | 'ingresos' | 'recepcion' | 'housekeeping' | 'finanzas' | 'facturas' | 'cadena' | 'marketing' | 'onboarding';
+type Page = 'dashboard' | 'ingresos' | 'recepcion' | 'housekeeping' | 'finanzas' | 'facturas' | 'cadena' | 'marketing' | 'usuarios' | 'onboarding';
 
 const NAV: Array<{ id: Page; label: string }> = [
   { id: 'dashboard', label: 'dashboard' },
@@ -24,6 +25,7 @@ const NAV: Array<{ id: Page; label: string }> = [
   { id: 'facturas', label: 'facturas' },
   { id: 'cadena', label: 'cadena' },
   { id: 'marketing', label: 'marketing' },
+  { id: 'usuarios', label: 'usuarios' },
   { id: 'onboarding', label: 'onboarding' }
 ];
 
@@ -42,11 +44,21 @@ function Login({ onLogin }: { onLogin: () => void }) {
     e.preventDefault();
     setError(null);
     try {
-      const res = await api<{ token: string }>('/gateway/auth/login', {
+      const res = await api<{ token?: string; twoFactorRequired?: boolean; challengeToken?: string }>('/gateway/auth/login', {
         method: 'POST',
         body: JSON.stringify({ email, password })
       });
-      setToken(res.token);
+      if (res.twoFactorRequired && res.challengeToken) {
+        const code = window.prompt(t('twoFactorCode') ?? 'Código 2FA');
+        if (!code) return;
+        const verified = await api<{ token: string }>('/gateway/auth/2fa/verify', {
+          method: 'POST',
+          body: JSON.stringify({ challengeToken: res.challengeToken, code })
+        });
+        setToken(verified.token);
+      } else if (res.token) {
+        setToken(res.token);
+      }
       onLogin();
     } catch (err) {
       setError((err as Error).message);
@@ -136,6 +148,7 @@ function App() {
         {page === 'facturas' && <Facturas hotels={hotels} hotelId={hotelId} />}
         {page === 'cadena' && <Cadena />}
         {page === 'marketing' && <Marketing hotelId={hotelId} />}
+        {page === 'usuarios' && <Usuarios />}
         {page === 'onboarding' && <Onboarding onCreated={loadHotels} />}
       </main>
     </div>

@@ -125,6 +125,63 @@ export async function registerRoutes(app: FastifyInstance, db: Db, pms: PmsClien
     return { intent: row, refundedCents: refundAmount };
   });
 
+  app.post<{ Body: unknown }>('/vault/cards', async (request, reply) => {
+    const input = z
+      .object({
+        reservationCode: z.string().min(1),
+        hotelId: z.string().uuid(),
+        brand: z.string().min(1).max(20),
+        last4: z.string().regex(/^\d{4}$/),
+        expMonth: z.coerce.number().int().min(1).max(12),
+        expYear: z.coerce.number().int().min(new Date().getFullYear()).max(2100),
+        holder: z.string().max(120).optional()
+      })
+      .parse(request.body);
+    const token = `tok_${randomUUID().replace(/-/g, '')}`;
+    const row = await db.queryOne(
+      'INSERT INTO vault_cards (id, hotel_id, reservation_code, token, brand, last4, exp_month, exp_year, holder) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id, hotel_id AS "hotelId", reservation_code AS "reservationCode", token, brand, last4, exp_month AS "expMonth", exp_year AS "expYear", holder, status',
+      [randomUUID(), input.hotelId, input.reservationCode, token, input.brand, input.last4, input.expMonth, input.expYear, input.holder ?? null]
+    );
+    reply.code(201);
+    return row;
+  });
+
+  app.get<{ Params: { code: string } }>('/reservations/:code/vault-cards', async (request) => {
+    return cast(
+      await db.query(
+        'SELECT id, hotel_id AS "hotelId", reservation_code AS "reservationCode", token, brand, last4, exp_month AS "expMonth", exp_year AS "expYear", holder, status FROM vault_cards WHERE reservation_code = $1 AND status = \'active\' ORDER BY created_at',
+        [request.params.code]
+      )
+    );
+  });
+
+  app.post<{ Params: { token: string }; Body: unknown }>('/vault/cards/:token/authorize', async (request) => {
+    const card = await db.queryOne<{ token: string; brand: string; last4: string; status: string; reservation_code: string; hotel_id: string }>('SELECT * FROM vault_cards WHERE token = $1', [request.params.token]);
+    if (!card || card.status !== 'active') throw NotFoundError(`vault card ${request.params.token} not found`);
+    const input = z.object({ amountCents: z.coerce.number().int().min(1) }).parse(request.body);
+    const id = randomUUID();
+    const row = await db.queryOne<IntentRow>(
+      "INSERT INTO payment_intents (id, reservation_code, hotel_id, amount_cents, status, provider) VALUES ($1, $2, $3, $4, 'authorized', 'vault') RETURNING *",
+      [id, card.reservation_code, card.hotel_id, input.amountCents]
+    );
+    await db.query('INSERT INTO payment_transactions (id, intent_id, type, amount_cents) VALUES ($1, $2, $3, $4)', [
+      randomUUID(),
+      id,
+      'authorize',
+      input.amountCents
+    ]);
+    return { intent: row, card: { token: card.token, brand: card.brand, last4: card.last4 } };
+  });
+
+  app.delete<{ Params: { token: string } }>('/vault/cards/:token', async (request) => {
+    const row = await db.queryOne(
+      "UPDATE vault_cards SET status = 'removed' WHERE token = $1 AND status = 'active' RETURNING token",
+      [request.params.token]
+    );
+    if (!row) throw NotFoundError(`vault card ${request.params.token} not found`);
+    return { ok: true };
+  });
+
   app.post<{ Body: unknown }>('/deposits', async (request, reply) => {
     const input = z
       .object({
