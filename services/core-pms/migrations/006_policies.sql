@@ -1,0 +1,2 @@
+ALTER TABLE rate_plans ADD COLUMN IF NOT EXISTS cancellation_policy TEXT NOT NULL DEFAULT 'flexible';
+ALTER TABLE rate_plans ADD COLUMN IF NOT EXISTS no_show_fee_pct INT NOT NULL DEFAULT 100;

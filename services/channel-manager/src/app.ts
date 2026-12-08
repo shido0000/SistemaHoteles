@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { z } from 'zod';
+import { cast, Db, type QueryRow } from '@sistema/service-kit';
 import { PmsClient } from './pmsClient';
 import { buildIcs, parseIcs } from './ical';
 import { buildBookingXml } from './bookingXml';
@@ -51,55 +52,72 @@ interface Listing {
   externalCode: string;
 }
 
-export function buildApp(pms: PmsClient): FastifyInstance {
+export function buildApp(pms: PmsClient, db: Db): FastifyInstance {
   const app = Fastify({ logger: false });
 
   app.addContentTypeParser(['text/calendar', 'text/plain'], { parseAs: 'string' }, (_req, body, done) => {
     done(null, body);
   });
 
-  const channels = new Map<string, Channel>();
-  const listings = new Map<string, Listing>();
-  const processedExternalCodes = new Set<string>();
+  async function requireChannel(id: string): Promise<Channel> {
+    const row = await db.queryOne('SELECT * FROM channels WHERE id = $1', [id]);
+    if (!row) throw Object.assign(new Error(`channel ${id} not found`), { statusCode: 404, code: 'not_found' });
+    return {
+      id: String(row.id),
+      name: String(row.name),
+      ota: String(row.ota),
+      createdAt: String(row.created_at)
+    };
+  }
 
-  app.get('/healthz', async () => ({
-    status: 'ok',
-    service: 'channel-manager',
-    channels: channels.size
-  }));
+  async function channelListings(channelId: string): Promise<Listing[]> {
+    return cast<Listing>(
+      await db.query('SELECT id, channel_id AS "channelId", hotel_id AS "hotelId", room_type_id AS "roomTypeId", external_code AS "externalCode" FROM listings WHERE channel_id = $1 ORDER BY created_at', [channelId])
+    );
+  }
+
+  app.get('/healthz', async () => {
+    const row = await db.queryOne<{ count: string }>('SELECT COUNT(*) AS count FROM channels');
+    return { status: 'ok', service: 'channel-manager', channels: Number(row?.count ?? 0) };
+  });
 
   app.post<{ Body: unknown }>('/channels', async (request, reply) => {
     const input = channelInput.parse(request.body);
-    const channel: Channel = { id: randomUUID(), ...input, createdAt: new Date().toISOString() };
-    channels.set(channel.id, channel);
-    return reply.code(201).send(channel);
+    const id = randomUUID();
+    const row = await db.queryOne(
+      'INSERT INTO channels (id, name, ota) VALUES ($1, $2, $3) RETURNING id, name, ota, created_at AS "createdAt"',
+      [id, input.name, input.ota]
+    );
+    return reply.code(201).send(row);
   });
 
-  app.get('/channels', async () => Array.from(channels.values()));
+  app.get('/channels', async () => cast(await db.query('SELECT id, name, ota, created_at AS "createdAt" FROM channels ORDER BY created_at')));
 
   app.post<{ Body: unknown }>('/listings', async (request, reply) => {
     const input = listingInput.parse(request.body);
-    if (!channels.has(input.channelId)) {
-      return reply.code(404).send({ error: 'not_found', message: `channel ${input.channelId} not found` });
-    }
-    const listing: Listing = { id: randomUUID(), ...input };
-    listings.set(listing.id, listing);
-    return reply.code(201).send(listing);
+    await requireChannel(input.channelId);
+    const id = randomUUID();
+    const row = await db.queryOne(
+      'INSERT INTO listings (id, channel_id, hotel_id, room_type_id, external_code) VALUES ($1, $2, $3, $4, $5) RETURNING id, channel_id AS "channelId", hotel_id AS "hotelId", room_type_id AS "roomTypeId", external_code AS "externalCode"',
+      [id, input.channelId, input.hotelId, input.roomTypeId, input.externalCode]
+    );
+    return reply.code(201).send(row);
   });
 
   app.get('/listings', async () =>
-    Array.from(channels.entries()).map(([channelId, channel]) => ({ channelId, name: channel.name, ota: channel.ota }))
+    cast(
+      await db.query(
+        `SELECT l.channel_id AS "channelId", c.name, c.ota FROM listings l JOIN channels c ON c.id = l.channel_id ORDER BY l.created_at`
+      )
+    )
   );
 
   app.post<{ Params: { channelId: string }; Body: unknown }>('/webhooks/:channelId/bookings', async (request, reply) => {
-    const channelId = request.params.channelId;
-    const channel = channels.get(channelId);
-    if (!channel) {
-      return reply.code(404).send({ error: 'not_found', message: `channel ${channelId} not found` });
-    }
+    const channel = await requireChannel(request.params.channelId);
     const input = otaBookingInput.parse(request.body);
 
-    if (processedExternalCodes.has(input.externalCode)) {
+    const seen = await db.queryOne('SELECT external_code FROM processed_external_codes WHERE external_code = $1', [input.externalCode]);
+    if (seen) {
       return reply.code(200).send({ status: 'duplicate_ignored', externalCode: input.externalCode });
     }
 
@@ -121,7 +139,7 @@ export function buildApp(pms: PmsClient): FastifyInstance {
       channel: channel.ota
     });
 
-    processedExternalCodes.add(input.externalCode);
+    await db.query('INSERT INTO processed_external_codes (external_code) VALUES ($1) ON CONFLICT DO NOTHING', [input.externalCode]);
     return reply.code(201).send({
       status: 'created',
       otaReference: input.externalCode,
@@ -131,13 +149,12 @@ export function buildApp(pms: PmsClient): FastifyInstance {
   });
 
   app.get<{ Params: { channelId: string } }>('/channels/:channelId/ical.ics', async (request, reply) => {
-    const channel = channels.get(request.params.channelId);
-    if (!channel) return reply.code(404).send({ error: 'not_found', message: `channel ${request.params.channelId} not found` });
-    const channelListings = Array.from(listings.values()).filter((l) => l.channelId === channel.id);
-    if (channelListings.length === 0) {
+    const channel = await requireChannel(request.params.channelId);
+    const listings = await channelListings(channel.id);
+    if (listings.length === 0) {
       return reply.code(404).send({ error: 'not_found', message: 'channel has no listings' });
     }
-    const hotelId = channelListings[0].hotelId;
+    const hotelId = listings[0].hotelId;
     const reservations = await pms.request<Array<Record<string, unknown>>>('GET', `/hotels/${hotelId}/reservations`);
     const guests = new Map<string, Record<string, unknown>>();
     const events: Array<{ uid: string; summary: string; checkIn: string; checkOut: string; guestName?: string; guestEmail?: string }> = [];
@@ -162,19 +179,19 @@ export function buildApp(pms: PmsClient): FastifyInstance {
   });
 
   app.post<{ Params: { channelId: string }; Body: unknown }>('/channels/:channelId/ical/import', async (request, reply) => {
-    const channel = channels.get(request.params.channelId);
-    if (!channel) return reply.code(404).send({ error: 'not_found', message: `channel ${request.params.channelId} not found` });
-    const channelListings = Array.from(listings.values()).filter((l) => l.channelId === channel.id);
-    if (channelListings.length === 0) {
+    const channel = await requireChannel(request.params.channelId);
+    const listings = await channelListings(channel.id);
+    if (listings.length === 0) {
       return reply.code(404).send({ error: 'not_found', message: 'channel has no listings' });
     }
-    const listing = channelListings[0];
+    const listing = listings[0];
     const body = typeof request.body === 'string' ? request.body : '';
     const events = parseIcs(body);
     const created: string[] = [];
     const skipped: string[] = [];
     for (const event of events) {
-      if (processedExternalCodes.has(event.uid)) {
+      const seen = await db.queryOne('SELECT external_code FROM processed_external_codes WHERE external_code = $1', [event.uid]);
+      if (seen) {
         skipped.push(event.uid);
         continue;
       }
@@ -194,7 +211,7 @@ export function buildApp(pms: PmsClient): FastifyInstance {
         children: 0,
         channel: 'airbnb'
       });
-      processedExternalCodes.add(event.uid);
+      await db.query('INSERT INTO processed_external_codes (external_code) VALUES ($1) ON CONFLICT DO NOTHING', [event.uid]);
       created.push(reservation.code);
     }
     reply.code(200);
@@ -202,8 +219,7 @@ export function buildApp(pms: PmsClient): FastifyInstance {
   });
 
   app.post<{ Params: { channelId: string }; Body: unknown }>('/channels/:channelId/push-availability', async (request, reply) => {
-    const channel = channels.get(request.params.channelId);
-    if (!channel) return reply.code(404).send({ error: 'not_found', message: `channel ${request.params.channelId} not found` });
+    const channel = await requireChannel(request.params.channelId);
     const input = z
       .object({
         hotelId: z.string().uuid(),
@@ -230,7 +246,7 @@ export function buildApp(pms: PmsClient): FastifyInstance {
     );
     const endpoint = process.env.BOOKING_XML_ENDPOINT;
     if (!endpoint) {
-      return { mode: 'mock', days: input.days.length, xmlBytes: Buffer.byteLength(xml) };
+      return { mode: 'mock', channel: channel.ota, days: input.days.length, xmlBytes: Buffer.byteLength(xml) };
     }
     const res = await fetch(endpoint, {
       method: 'POST',

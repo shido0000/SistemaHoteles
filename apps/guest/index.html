@@ -21,16 +21,95 @@
       .chat-staff { background: #f1f5f9; }
       .chat-row { display: flex; gap: 0.5rem; margin-top: 0.5rem; }
       .chat-row input { flex: 1; }
+      .lang { float: right; padding: 0.25rem 0.5rem; }
     </style>
   </head>
   <body>
-    <h1>Check-in digital</h1>
+    <h1><span data-i18n="title">Check-in digital</span>
+      <select class="lang" id="lang">
+        <option value="es">ES</option>
+        <option value="en">EN</option>
+      </select>
+    </h1>
     <div id="app">
-      <p>Cargando…</p>
+      <p data-i18n="loading">Cargando…</p>
     </div>
     <script>
       var API = localStorage.getItem('sh_api') || 'http://localhost:3017/v1';
       var token = new URLSearchParams(location.search).get('token');
+
+      var I18N = {
+        es: {
+          title: 'Check-in digital',
+          loading: 'Cargando…',
+          formIntro: 'Introduce los datos del viajero. Puedes escanear tu DNI/pasaporte o rellenarlos a mano.',
+          ocrProcessing: 'Procesando imagen con OCR…',
+          ocrExtracted: 'Datos extraídos, revísalos y corrige si hace falta.',
+          ocrUnavailable: 'OCR no disponible o documento no reconocido; introduce los datos a mano.',
+          docNumber: 'Número de documento',
+          firstName: 'Nombre',
+          lastName: 'Apellidos',
+          nationality: 'Nacionalidad (ES, FR, DE…)',
+          completeCheckin: 'Completar check-in',
+          checkinDone: '✅ Check-in completado',
+          mobileKeyPin: 'Tu llave móvil (PIN):',
+          keyAtDesk: 'Recoge tu llave en recepción.',
+          upsellTitle: 'Mejora tu estancia',
+          noUpsells: 'No hay servicios disponibles ahora mismo.',
+          add: 'Añadir',
+          added: 'Añadido ✓',
+          retry: 'Reintentar',
+          addFailed: 'No se pudo añadir',
+          chatTitle: 'Chat con recepción',
+          chatPlaceholder: 'Escribe un mensaje…',
+          send: 'Enviar',
+          missingToken: 'Falta el token de check-in en la URL (?token=…)',
+          invalidLink: 'Enlace de check-in no válido',
+          alreadyCompleted: 'Este check-in ya está completado.',
+          genericError: 'Error'
+        },
+        en: {
+          title: 'Digital check-in',
+          loading: 'Loading…',
+          formIntro: 'Enter the traveller details. You can scan your ID/passport or fill them in by hand.',
+          ocrProcessing: 'Processing image with OCR…',
+          ocrExtracted: 'Details extracted, please review and correct if needed.',
+          ocrUnavailable: 'OCR unavailable or document not recognised; please enter the details manually.',
+          docNumber: 'Document number',
+          firstName: 'First name',
+          lastName: 'Last name',
+          nationality: 'Nationality (ES, FR, DE…)',
+          completeCheckin: 'Complete check-in',
+          checkinDone: '✅ Check-in completed',
+          mobileKeyPin: 'Your mobile key (PIN):',
+          keyAtDesk: 'Pick up your key at reception.',
+          upsellTitle: 'Enhance your stay',
+          noUpsells: 'No services available right now.',
+          add: 'Add',
+          added: 'Added ✓',
+          retry: 'Retry',
+          addFailed: 'Could not add',
+          chatTitle: 'Chat with reception',
+          chatPlaceholder: 'Type a message…',
+          send: 'Send',
+          missingToken: 'Missing check-in token in the URL (?token=…)',
+          invalidLink: 'Invalid check-in link',
+          alreadyCompleted: 'This check-in is already completed.',
+          genericError: 'Error'
+        }
+      };
+
+      function lang() {
+        return localStorage.getItem('sh_guest_lang') || 'es';
+      }
+      function t(key) {
+        return (I18N[lang()] && I18N[lang()][key]) || I18N.es[key] || key;
+      }
+      document.getElementById('lang').value = lang();
+      document.getElementById('lang').addEventListener('change', function (e) {
+        localStorage.setItem('sh_guest_lang', e.target.value);
+        location.reload();
+      });
 
       function el(tag, attrs, text) {
         var e = document.createElement(tag);
@@ -48,25 +127,25 @@
       function renderForm(checkin) {
         var app = document.getElementById('app');
         app.innerHTML = '';
-        app.appendChild(el('p', {}, 'Introduce los datos del viajero. Puedes escanear tu DNI/pasaporte o rellenarlos a mano.'));
+        app.appendChild(el('p', {}, t('formIntro')));
 
         var file = el('input', { type: 'file', accept: 'image/*' });
         var ocrStatus = el('p', { id: 'ocr-status' });
         var docType = el('select');
-        ['dni', 'pasaporte', 'nie', 'otro'].forEach(function (t) {
-          var o = el('option', { value: t }, t.toUpperCase());
+        ['dni', 'pasaporte', 'nie', 'otro'].forEach(function (tp) {
+          var o = el('option', { value: tp }, tp.toUpperCase());
           docType.appendChild(o);
         });
-        var docNumber = el('input', { placeholder: 'Número de documento' });
-        var firstName = el('input', { placeholder: 'Nombre' });
-        var lastName = el('input', { placeholder: 'Apellidos' });
-        var nationality = el('input', { placeholder: 'Nacionalidad (ES, FR, DE…)', maxlength: '2' });
+        var docNumber = el('input', { placeholder: t('docNumber') });
+        var firstName = el('input', { placeholder: t('firstName') });
+        var lastName = el('input', { placeholder: t('lastName') });
+        var nationality = el('input', { placeholder: t('nationality'), maxlength: '2' });
         var birthdate = el('input', { type: 'date' });
 
         file.addEventListener('change', function () {
           var f = file.files && file.files[0];
           if (!f) return;
-          ocrStatus.textContent = 'Procesando imagen con OCR…';
+          ocrStatus.textContent = t('ocrProcessing');
           var reader = new FileReader();
           reader.onload = function () {
             fetch(API + '/checkin/ocr/document', {
@@ -82,19 +161,19 @@
                   lastName.value = res.fields.lastName || '';
                   nationality.value = res.fields.nationality || '';
                   birthdate.value = res.fields.birthdate || '';
-                  ocrStatus.textContent = 'Datos extraídos, revísalos y corrige si hace falta.';
+                  ocrStatus.textContent = t('ocrExtracted');
                 } else {
-                  ocrStatus.textContent = 'OCR no disponible o documento no reconocido; introduce los datos a mano.';
+                  ocrStatus.textContent = t('ocrUnavailable');
                 }
               })
               .catch(function () {
-                ocrStatus.textContent = 'OCR no disponible; introduce los datos a mano.';
+                ocrStatus.textContent = t('ocrUnavailable');
               });
           };
           reader.readAsDataURL(f);
         });
 
-        var button = el('button', { type: 'submit' }, 'Completar check-in');
+        var button = el('button', { type: 'submit' }, t('completeCheckin'));
         var form = el('form');
         [file, ocrStatus, docType, docNumber, firstName, lastName, nationality, birthdate, button].forEach(function (n) {
           form.appendChild(n);
@@ -114,7 +193,7 @@
             })
           })
             .then(function (r) {
-              if (!r.ok) return r.json().then(function (b) { throw new Error(b.message || 'Error'); });
+              if (!r.ok) return r.json().then(function (b) { throw new Error(b.message || t('genericError')); });
               return r.json();
             })
             .then(function () {
@@ -124,12 +203,12 @@
             })
             .then(function (key) {
               app.innerHTML = '';
-              app.appendChild(el('p', { class: 'ok' }, '✅ Check-in completado'));
+              app.appendChild(el('p', { class: 'ok' }, t('checkinDone')));
               if (key && key.pin) {
-                app.appendChild(el('p', {}, 'Tu llave móvil (PIN):'));
+                app.appendChild(el('p', {}, t('mobileKeyPin')));
                 app.appendChild(el('div', { class: 'key' }, key.pin));
               } else {
-                app.appendChild(el('p', {}, 'Recoge tu llave en recepción.'));
+                app.appendChild(el('p', {}, t('keyAtDesk')));
               }
               renderExtras(checkin, app);
             })
@@ -142,29 +221,29 @@
         var code = checkin.reservation_code;
 
         var upsellSection = el('div', { class: 'section' });
-        upsellSection.appendChild(el('h3', {}, 'Mejora tu estancia'));
+        upsellSection.appendChild(el('h3', {}, t('upsellTitle')));
         fetch(API + '/checkin/hotels/' + checkin.hotel_id + '/upsells')
           .then(function (r) { return r.ok ? r.json() : []; })
           .catch(function () { return []; })
           .then(function (upsells) {
             if (!upsells.length) {
-              upsellSection.appendChild(el('p', { class: 'muted' }, 'No hay servicios disponibles ahora mismo.'));
+              upsellSection.appendChild(el('p', { class: 'muted' }, t('noUpsells')));
               return;
             }
             upsells.forEach(function (u) {
               var row = el('div', { class: 'upsell' });
               row.appendChild(el('span', {}, u.name + ' — ' + (u.price_cents / 100).toFixed(2) + ' €'));
-              var btn = el('button', { type: 'button' }, 'Añadir');
+              var btn = el('button', { type: 'button' }, t('add'));
               btn.addEventListener('click', function () {
                 btn.disabled = true;
                 fetch(API + '/checkin/reservations/' + code + '/upsells/' + u.id + '/order', { method: 'POST' })
                   .then(function (r) {
-                    if (!r.ok) throw new Error('No se pudo añadir');
-                    btn.textContent = 'Añadido ✓';
+                    if (!r.ok) throw new Error(t('addFailed'));
+                    btn.textContent = t('added');
                   })
                   .catch(function () {
                     btn.disabled = false;
-                    btn.textContent = 'Reintentar';
+                    btn.textContent = t('retry');
                   });
               });
               row.appendChild(btn);
@@ -174,10 +253,10 @@
         app.appendChild(upsellSection);
 
         var chatSection = el('div', { class: 'section' });
-        chatSection.appendChild(el('h3', {}, 'Chat con recepción'));
+        chatSection.appendChild(el('h3', {}, t('chatTitle')));
         var log = el('div', { class: 'chat-log' });
-        var input = el('input', { placeholder: 'Escribe un mensaje…' });
-        var send = el('button', { type: 'button' }, 'Enviar');
+        var input = el('input', { placeholder: t('chatPlaceholder') });
+        var send = el('button', { type: 'button' }, t('send'));
         var row = el('div', { class: 'chat-row' });
         row.appendChild(input);
         row.appendChild(send);
@@ -209,7 +288,7 @@
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ body: body, direction: 'guest_to_staff' })
           })
-            .then(function (r) { if (!r.ok) throw new Error('Error'); input.value = ''; refresh(); })
+            .then(function (r) { if (!r.ok) throw new Error(t('genericError')); input.value = ''; refresh(); })
             .catch(function () {})
             .then(function () { send.disabled = false; });
         }
@@ -218,18 +297,18 @@
       }
 
       if (!token) {
-        renderError('Falta el token de check-in en la URL (?token=…)');
+        renderError(t('missingToken'));
       } else {
         fetch(API + '/checkin/checkins/' + token)
           .then(function (r) {
-            if (!r.ok) throw new Error('Enlace de check-in no válido');
+            if (!r.ok) throw new Error(t('invalidLink'));
             return r.json();
           })
           .then(function (checkin) {
             if (checkin.status === 'completed') {
               var app = document.getElementById('app');
               app.innerHTML = '';
-              app.appendChild(el('p', { class: 'ok' }, 'Este check-in ya está completado.'));
+              app.appendChild(el('p', { class: 'ok' }, t('alreadyCompleted')));
               renderExtras(checkin, app);
             } else {
               renderForm(checkin);

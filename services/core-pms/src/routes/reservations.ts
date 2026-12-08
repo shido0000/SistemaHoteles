@@ -28,7 +28,7 @@ const reservationInput = z.object({
 
 const chargeInput = z.object({
   description: z.string().min(1),
-  amountCents: z.coerce.number().int().min(0)
+  amountCents: z.coerce.number().int()
 });
 
 const transferInput = z.object({
@@ -255,6 +255,41 @@ export async function registerReservationRoutes(app: FastifyInstance, db: Db): P
     return serializeReservation(row as QueryRow);
   });
 
+  app.post<{ Params: { code: string }; Body: unknown }>('/reservations/:code/cancel', async (request) => {
+    const reservation = await requireReservation(db, request.params.code);
+    if (!['confirmed', 'pending'].includes(String(reservation.status))) {
+      throw ConflictError(`reservation ${request.params.code} is ${String(reservation.status)}, not cancellable`);
+    }
+    const input = z.object({ reason: z.string().min(1).optional() }).parse(request.body ?? {});
+    const ratePlan = reservation.rate_plan_id
+      ? await db.queryOne<QueryRow>('SELECT * FROM rate_plans WHERE id = $1', [reservation.rate_plan_id])
+      : null;
+    const policy = String(ratePlan?.cancellation_policy ?? 'flexible');
+    const checkIn = isoDay(reservation.check_in);
+    const today = new Date().toISOString().slice(0, 10);
+    const daysToArrival = Math.round((Date.parse(`${checkIn}T00:00:00Z`) - Date.parse(`${today}T00:00:00Z`)) / 86400000);
+    let penaltyPct = 0;
+    if (policy === 'strict') penaltyPct = 100;
+    else if (policy === 'moderate') penaltyPct = daysToArrival < 3 ? 50 : 0;
+    const penaltyCents = Math.round((Number(reservation.total_cents) * penaltyPct) / 100);
+    if (penaltyCents > 0) {
+      await db.query('INSERT INTO reservation_charges (id, reservation_id, description, amount_cents) VALUES ($1, $2, $3, $4)', [
+        randomUUID(),
+        reservation.id,
+        `Penalizacion de cancelacion (politica ${policy})`,
+        penaltyCents
+      ]);
+    }
+    const row = await db.queryOne("UPDATE reservations SET status = 'cancelled' WHERE id = $1 RETURNING *", [reservation.id]);
+    await recordEvent(db, 'reservation.cancelled', {
+      ...reservationEventData(row as QueryRow),
+      policy,
+      penaltyCents,
+      reason: input.reason ?? null
+    });
+    return { ...serializeReservation(row as QueryRow), policy, penaltyPct, penaltyCents };
+  });
+
   app.post<{ Params: { code: string } }>('/reservations/:code/no-show', async (request) => {
     const reservation = await requireReservation(db, request.params.code);
     if (reservation.status !== 'confirmed') {
@@ -304,16 +339,6 @@ export async function registerReservationRoutes(app: FastifyInstance, db: Db): P
       [input.minStay ?? plan.min_stay, input.closedToArrival ?? plan.closed_to_arrival, request.params.ratePlanId]
     );
     return row;
-  });
-
-  app.post<{ Params: { code: string } }>('/reservations/:code/cancel', async (request) => {
-    const reservation = await requireReservation(db, request.params.code);
-    if (reservation.status === 'checked_in' || reservation.status === 'checked_out') {
-      throw ConflictError(`cannot cancel a ${String(reservation.status)} reservation`);
-    }
-    const row = await db.queryOne("UPDATE reservations SET status = 'cancelled' WHERE id = $1 RETURNING *", [reservation.id]);
-    await recordEvent(db, 'reservation.cancelled', reservationEventData(row as QueryRow));
-    return serializeReservation(row as QueryRow);
   });
 
   app.post<{ Params: { code: string }; Body: unknown }>('/reservations/:code/transfer', async (request, reply) => {

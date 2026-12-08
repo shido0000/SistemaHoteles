@@ -1,6 +1,7 @@
+import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import { cast, Db, NotFoundError } from '@sistema/service-kit';
+import { cast, Db, NotFoundError, PmsClient } from '@sistema/service-kit';
 
 export interface EtlResult {
   reservations: number;
@@ -52,7 +53,7 @@ export async function runEtl(db: Db): Promise<EtlResult> {
 
 const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'expected YYYY-MM-DD');
 
-export async function registerRoutes(app: FastifyInstance, db: Db): Promise<void> {
+export async function registerRoutes(app: FastifyInstance, db: Db, pms?: PmsClient): Promise<void> {
   app.post('/etl/run', async () => {
     const result = await runEtl(db);
     return { etl: 'completed', ...result };
@@ -103,6 +104,48 @@ export async function registerRoutes(app: FastifyInstance, db: Db): Promise<void
         status: r.status,
         reservations: Number(r.reservations)
       }))
+    };
+  });
+
+  app.post<{ Params: { hotelId: string }; Body: unknown }>('/hotels/:hotelId/pickup-snapshots/run', async (request, reply) => {
+    if (!pms) throw new Error('pickup snapshots require PMS_BASE_URL');
+    const input = z.object({ days: z.coerce.number().int().min(1).max(120).default(30) }).parse(request.body ?? {});
+    const rows = await pms.request<Array<{ stay_date: string; rooms_sold: number; revenue_cents: number }>>(
+      'GET',
+      `/hotels/${request.params.hotelId}/pickup?days=${input.days}`
+    );
+    const capturedAt = new Date();
+    for (const row of rows) {
+      await db.query(
+        'INSERT INTO pickup_snapshots (id, hotel_id, stay_date, rooms_sold, revenue_cents, captured_at) VALUES ($1, $2, $3::date, $4, $5, $6)',
+        [randomUUID(), request.params.hotelId, row.stay_date, row.rooms_sold, row.revenue_cents, capturedAt]
+      );
+    }
+    reply.code(201);
+    return { captured: rows.length, capturedAt: capturedAt.toISOString() };
+  });
+
+  app.get<{ Params: { hotelId: string }; Querystring: unknown }>('/hotels/:hotelId/pickup-trend', async (request) => {
+    const input = z
+      .object({ stayDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/) })
+      .parse(request.query);
+    const rows = cast<{ stay_date: string; rooms_sold: number; revenue_cents: number; captured_at: string }>(
+      await db.query(
+        'SELECT stay_date::text, rooms_sold, revenue_cents, captured_at FROM pickup_snapshots WHERE hotel_id = $1 AND stay_date = $2::date ORDER BY captured_at',
+        [request.params.hotelId, input.stayDate]
+      )
+    );
+    if (rows.length === 0) throw NotFoundError(`no pickup snapshots for stay date ${input.stayDate}`);
+    const first = rows[0];
+    const last = rows[rows.length - 1];
+    return {
+      hotelId: request.params.hotelId,
+      stayDate: input.stayDate,
+      series: rows.map((r) => ({ capturedAt: r.captured_at, roomsSold: r.rooms_sold, revenueCents: r.revenue_cents })),
+      pickup: {
+        roomsSoldGained: last.rooms_sold - first.rooms_sold,
+        revenueCentsGained: last.revenue_cents - first.revenue_cents
+      }
     };
   });
 

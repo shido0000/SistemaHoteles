@@ -1,9 +1,10 @@
 import { randomUUID, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
-import { cast, Db, NotFoundError, UnauthorizedError, ValidationError, verifyJwt, type JwtPayload } from '@sistema/service-kit';
+import { cast, Db, NotFoundError, UnauthorizedError, ValidationError, verifyJwt, signJwt, type JwtPayload } from '@sistema/service-kit';
+import { generateTotpSecret, otpauthUrl, verifyTotp } from './totp';
 
-export const ROLES = ['recepcion', 'gerente', 'direccion'] as const;
+export const ROLES = ['recepcion', 'gerente', 'direccion', 'housekeeper', 'fnb', 'finanzas', 'marketing'] as const;
 export type Role = (typeof ROLES)[number];
 
 const MANAGER_ROLES: Role[] = ['gerente', 'direccion'];
@@ -13,34 +14,36 @@ export interface ServiceRoute {
   upstream: string;
   apiKey?: string;
   minRole?: 'any' | 'manager';
+  roles?: Role[];
 }
 
-export const DEFAULT_SERVICE_ROUTES: Array<{ name: string; port: number; minRole: 'any' | 'manager' }> = [
-  { name: 'core-pms', port: 3001, minRole: 'any' },
+export const DEFAULT_SERVICE_ROUTES: Array<{ name: string; port: number; minRole: 'any' | 'manager'; roles?: Role[] }> = [
+  { name: 'core-pms', port: 3001, minRole: 'any', roles: ['recepcion', 'housekeeper', 'fnb', 'gerente', 'direccion'] },
   { name: 'booking-engine', port: 3002, minRole: 'any' },
-  { name: 'channel-manager', port: 3003, minRole: 'any' },
-  { name: 'revenue', port: 3004, minRole: 'manager' },
-  { name: 'payments', port: 3005, minRole: 'any' },
-  { name: 'ops', port: 3006, minRole: 'any' },
-  { name: 'fnb', port: 3007, minRole: 'any' },
-  { name: 'leisure', port: 3008, minRole: 'any' },
-  { name: 'crm', port: 3009, minRole: 'any' },
+  { name: 'channel-manager', port: 3003, minRole: 'any', roles: ['recepcion', 'marketing', 'gerente', 'direccion'] },
+  { name: 'revenue', port: 3004, minRole: 'manager', roles: ['finanzas', 'marketing', 'gerente', 'direccion'] },
+  { name: 'payments', port: 3005, minRole: 'any', roles: ['recepcion', 'finanzas', 'gerente', 'direccion'] },
+  { name: 'ops', port: 3006, minRole: 'any', roles: ['housekeeper', 'recepcion', 'gerente', 'direccion'] },
+  { name: 'fnb', port: 3007, minRole: 'any', roles: ['fnb', 'recepcion', 'gerente', 'direccion'] },
+  { name: 'leisure', port: 3008, minRole: 'any', roles: ['fnb', 'recepcion', 'gerente', 'direccion'] },
+  { name: 'crm', port: 3009, minRole: 'any', roles: ['marketing', 'recepcion', 'gerente', 'direccion'] },
   { name: 'messaging', port: 3010, minRole: 'any' },
   { name: 'checkin', port: 3011, minRole: 'any' },
-  { name: 'finance', port: 3012, minRole: 'manager' },
+  { name: 'finance', port: 3012, minRole: 'manager', roles: ['finanzas', 'gerente', 'direccion'] },
   { name: 'hr', port: 3013, minRole: 'manager' },
-  { name: 'bi', port: 3014, minRole: 'manager' },
+  { name: 'bi', port: 3014, minRole: 'manager', roles: ['finanzas', 'marketing', 'gerente', 'direccion'] },
   { name: 'hub', port: 3015, minRole: 'manager' },
-  { name: 'infra', port: 3016, minRole: 'any' },
-  { name: 'dw', port: 3018, minRole: 'manager' }
+  { name: 'infra', port: 3016, minRole: 'any', roles: ['housekeeper', 'recepcion', 'gerente', 'direccion'] },
+  { name: 'dw', port: 3018, minRole: 'manager', roles: ['finanzas', 'gerente', 'direccion'] }
 ];
 
 export function serviceRoutes(env: NodeJS.ProcessEnv = process.env): ServiceRoute[] {
-  return DEFAULT_SERVICE_ROUTES.map(({ name, port, minRole }) => ({
+  return DEFAULT_SERVICE_ROUTES.map(({ name, port, minRole, roles }) => ({
     prefix: `/v1/${name}`,
     upstream: env[`${name.toUpperCase().replace(/-/g, '_')}_URL`] ?? `http://localhost:${port}`,
     apiKey: env.UPSTREAM_API_KEY,
-    minRole
+    minRole,
+    roles
   }));
 }
 
@@ -78,9 +81,11 @@ export function authenticate(header: string | undefined, jwtSecret: string): Jwt
   return payload;
 }
 
-function roleAllowed(role: string, minRole: 'any' | 'manager'): boolean {
-  if (minRole === 'any') return ROLES.includes(role as Role);
-  return MANAGER_ROLES.includes(role as Role);
+function roleAllowed(role: string, minRole: 'any' | 'manager' | undefined, allowlist: Role[] | undefined): boolean {
+  if (MANAGER_ROLES.includes(role as Role)) return true;
+  if (allowlist) return allowlist.includes(role as Role);
+  if (minRole === 'manager') return false;
+  return ROLES.includes(role as Role);
 }
 
 export async function registerRoutes(app: FastifyInstance, db: Db, options: { jwtSecret: string; routes: ServiceRoute[] }): Promise<void> {
@@ -118,7 +123,7 @@ export async function registerRoutes(app: FastifyInstance, db: Db, options: { jw
     const route = options.routes.find((r) => request.url.startsWith(r.prefix));
     if (!route) return;
     const user = authenticate(request.headers.authorization, options.jwtSecret);
-    if (!roleAllowed(user.role, route.minRole ?? 'any')) {
+    if (!roleAllowed(user.role, route.minRole, route.roles)) {
       await reply.code(403).send({ error: 'forbidden', message: `role ${user.role} cannot access ${route.prefix}` });
       return;
     }
@@ -140,20 +145,107 @@ export async function registerRoutes(app: FastifyInstance, db: Db, options: { jw
 
   app.post<{ Body: unknown }>('/auth/login', async (request) => {
     const input = z.object({ email: z.string().email(), password: z.string().min(1) }).parse(request.body);
-    const user = await db.queryOne<{ id: string; email: string; password_hash: string; role: string; hotel_id: string | null; active: boolean }>(
-      'SELECT * FROM users WHERE email = $1',
-      [input.email]
-    );
+    const user = await db.queryOne<{
+      id: string;
+      email: string;
+      password_hash: string;
+      role: string;
+      hotel_id: string | null;
+      active: boolean;
+      twofa_enabled: boolean;
+    }>('SELECT * FROM users WHERE email = $1', [input.email]);
     if (!user || !user.active || !verifyPassword(input.password, user.password_hash)) {
       throw UnauthorizedError('invalid credentials');
     }
-    const { signJwt } = await import('@sistema/service-kit');
+    if (user.twofa_enabled) {
+      const challenge = signJwt({ sub: user.id, email: user.email, role: '2fa-challenge' }, options.jwtSecret, 300);
+      return { twoFactorRequired: true, challengeToken: challenge };
+    }
     const token = signJwt(
       { sub: user.id, email: user.email, role: user.role, hotelId: user.hotel_id ?? undefined },
       options.jwtSecret,
       12 * 3600
     );
     return { token, user: { id: user.id, email: user.email, role: user.role, hotelId: user.hotel_id } };
+  });
+
+  app.post<{ Body: unknown }>('/auth/2fa/verify', async (request) => {
+    const input = z.object({ challengeToken: z.string().min(10), code: z.string().regex(/^\d{6}$/) }).parse(request.body);
+    let payload: JwtPayload | null = null;
+    try {
+      payload = verifyJwt(input.challengeToken, options.jwtSecret);
+    } catch {
+      payload = null;
+    }
+    if (!payload || payload.role !== '2fa-challenge') throw UnauthorizedError('challenge expired or invalid, log in again');
+    const user = await db.queryOne<{ id: string; email: string; role: string; hotel_id: string | null; twofa_secret: string | null }>(
+      'SELECT * FROM users WHERE id = $1',
+      [payload.sub]
+    );
+    if (!user?.twofa_secret || !verifyTotp(user.twofa_secret, input.code)) {
+      throw UnauthorizedError('invalid 2FA code');
+    }
+    const token = signJwt(
+      { sub: user.id, email: user.email, role: user.role, hotelId: user.hotel_id ?? undefined },
+      options.jwtSecret,
+      12 * 3600
+    );
+    return { token, user: { id: user.id, email: user.email, role: user.role, hotelId: user.hotel_id } };
+  });
+
+  app.post('/auth/2fa/setup', async (request) => {
+    const caller = authenticate(request.headers.authorization, options.jwtSecret);
+    if (caller.role === '2fa-challenge') throw UnauthorizedError('complete login first');
+    const secret = generateTotpSecret();
+    await db.query('UPDATE users SET twofa_secret = $2, twofa_enabled = false WHERE id = $1', [caller.sub, secret]);
+    return { secret, otpauthUrl: otpauthUrl(caller.email, secret) };
+  });
+
+  app.post<{ Body: unknown }>('/auth/2fa/enable', async (request) => {
+    const caller = authenticate(request.headers.authorization, options.jwtSecret);
+    if (caller.role === '2fa-challenge') throw UnauthorizedError('complete login first');
+    const input = z.object({ code: z.string().regex(/^\d{6}$/) }).parse(request.body);
+    const user = await db.queryOne<{ twofa_secret: string | null }>('SELECT twofa_secret FROM users WHERE id = $1', [caller.sub]);
+    if (!user?.twofa_secret) throw ValidationError('run POST /auth/2fa/setup first');
+    if (!verifyTotp(user.twofa_secret, input.code)) throw UnauthorizedError('invalid 2FA code');
+    await db.query('UPDATE users SET twofa_enabled = true WHERE id = $1', [caller.sub]);
+    return { ok: true, twoFactorEnabled: true };
+  });
+
+  app.post<{ Body: unknown }>('/auth/2fa/disable', async (request) => {
+    const caller = authenticate(request.headers.authorization, options.jwtSecret);
+    if (caller.role === '2fa-challenge') throw UnauthorizedError('complete login first');
+    const input = z.object({ code: z.string().regex(/^\d{6}$/) }).parse(request.body);
+    const user = await db.queryOne<{ twofa_secret: string | null }>('SELECT twofa_secret FROM users WHERE id = $1', [caller.sub]);
+    if (!user?.twofa_secret || !verifyTotp(user.twofa_secret, input.code)) throw UnauthorizedError('invalid 2FA code');
+    await db.query('UPDATE users SET twofa_enabled = false, twofa_secret = NULL WHERE id = $1', [caller.sub]);
+    return { ok: true, twoFactorEnabled: false };
+  });
+
+  app.get('/auth/users', async (request) => {
+    const caller = authenticate(request.headers.authorization, options.jwtSecret);
+    if (!MANAGER_ROLES.includes(caller.role as Role)) throw UnauthorizedError('only managers can list users');
+    return cast(
+      await db.query('SELECT id, email, role, hotel_id AS "hotelId", active, twofa_enabled AS "twoFactorEnabled", created_at AS "createdAt" FROM users ORDER BY created_at')
+    );
+  });
+
+  app.patch<{ Params: { id: string }; Body: unknown }>('/auth/users/:id', async (request) => {
+    const caller = authenticate(request.headers.authorization, options.jwtSecret);
+    if (caller.role !== 'direccion') throw UnauthorizedError('only direccion can modify users');
+    const input = z
+      .object({
+        role: z.enum(ROLES).optional(),
+        active: z.boolean().optional()
+      })
+      .parse(request.body);
+    if (input.role === undefined && input.active === undefined) throw ValidationError('nothing to update');
+    const row = await db.queryOne(
+      'UPDATE users SET role = COALESCE($2, role), active = COALESCE($3, active) WHERE id = $1 RETURNING id, email, role, hotel_id AS "hotelId", active',
+      [request.params.id, input.role ?? null, input.active ?? null]
+    );
+    if (!row) throw NotFoundError(`user ${request.params.id} not found`);
+    return row;
   });
 
   app.post<{ Body: unknown }>('/auth/users', async (request, reply) => {
