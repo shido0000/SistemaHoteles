@@ -198,6 +198,8 @@ NPS, chat huésped-recepción y upsells desde la app de huésped.
 
 18. ✅ Ronda H — multi-propiedad y control de stocks: **búsqueda de disponibilidad de cadena** (`GET /chain/availability` con filtro por ciudad, disponibilidad mínima por noche y precio desde por tipo), **journeys de mensajería** pre-arrival/post-checkout con plantillas, ejecución manual por fecha y dedupe de envíos (`/hotels/:id/journeys` + `/run`), **par levels de stock** con upsert (`/hotels/:id/stock/par-levels`) y **alertas de reposición** con déficit ordenado (`/hotels/:id/stock/alerts`, incluye ingredientes sin movimientos), y **productividad de housekeeping** por camarero con tareas completadas, pendientes y minutos medios (`/hotels/:id/housekeeping/productivity`). Búsqueda de disponibilidad de cadena en la página admin Cadena.
 
+19. ✅ Ronda I — distribución avanzada: **push de tarifas (ARI) por canal** con upsert por fecha/tipo y precio de venta inflado por la comisión del OTA (`POST /channels/:id/push-rates` + historial en `/channels/:id/rate-pushes`), **stop-sell por canal y rango de fechas** (`POST /channels/:id/stop-sell` con close/open; el push de disponibilidad fuerza disponible 0 y cerrado en las fechas cerradas, visible en `closedByStopSell`), e **informe de paridad tarifaria** (`GET /parity?hotelId&from&to`): compara el precio directo del calendario tarifario con el precio de venta por canal y lista las infracciones donde el OTA vende por debajo del directo. Sección de paridad de tarifas en la página admin Comercial.
+
 ## Pendiente — credenciales de producción
 
 Los conectores del bloque 1 ya hablan los protocolos reales; para el paso a producción solo

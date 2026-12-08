@@ -120,6 +120,8 @@ jobs:
         run: node scripts/smoke-g.js
       - name: Smoke Ronda H (disponibilidad de cadena + journeys + par levels + productividad housekeeping)
         run: node scripts/smoke-h.js
+      - name: Smoke Ronda I (push de tarifas ARI + stop-sell por canal + paridad tarifaria)
+        run: node scripts/smoke-i.js
       - name: Print service logs on failure
         if: failure()
         run: |
